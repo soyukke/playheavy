@@ -1,0 +1,24 @@
+# Zig
+zig-cache/
+zig-out/
+.zig-cache/
+
+# Nix
+result
+result-*
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# Internal docs
+.notes/
+
+# Claude Code
+.claude/
+
+# Dev workspace
+dev-verify-workspace/

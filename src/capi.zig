@@ -1,0 +1,374 @@
+// C ABI エクスポート — Python / 他言語バインディング用
+//
+// playheavy の高レベル App API を C 関数として公開する。
+// `zig build dylib` で libplayheavy_c.dylib を生成。
+
+const std = @import("std");
+const playheavy = @import("playheavy");
+const App = playheavy.app.App;
+const keyboard = playheavy.keyboard;
+
+const c_alloc = std.heap.c_allocator;
+
+fn getApp(handle: *anyopaque) *App {
+    return @ptrCast(@alignCast(handle));
+}
+
+fn span(ptr: ?[*:0]const u8) ?[]const u8 {
+    return if (ptr) |p| std.mem.span(p) else null;
+}
+
+fn errToCode(err: anyerror) c_int {
+    return switch (err) {
+        error.Timeout => -1,
+        error.AssertionFailed => -2,
+        error.EventCreationFailed => -3,
+        error.InvalidUIElement => -4,
+        error.CaptureFailure => -5,
+        error.Failure => -6,
+        error.UnknownKey => -7,
+        else => -99,
+    };
+}
+
+// ================================================================
+// App ライフサイクル
+// ================================================================
+
+/// App を生成して opaque handle を返す。失敗時は null。
+export fn ph_app_create(pid: c_int) ?*anyopaque {
+    const app = c_alloc.create(App) catch return null;
+    app.* = App.init(c_alloc, pid) catch {
+        c_alloc.destroy(app);
+        return null;
+    };
+    return @ptrCast(app);
+}
+
+/// Inspector プロトコルで接続する (ゲーム等 AX 非対応アプリ用)。
+export fn ph_app_connect(port: u16) ?*anyopaque {
+    const app = c_alloc.create(App) catch return null;
+    app.* = App.connect(c_alloc, port) catch {
+        c_alloc.destroy(app);
+        return null;
+    };
+    return @ptrCast(app);
+}
+
+/// App を破棄する。
+export fn ph_app_destroy(handle: *anyopaque) void {
+    const app = getApp(handle);
+    app.deinit();
+    c_alloc.destroy(app);
+}
+
+// ================================================================
+// 操作
+// ================================================================
+
+/// role/title/description 指定で要素をクリック (auto-wait)。
+export fn ph_click(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    app.click(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// role/description 指定で要素をクリック (auto-wait)。Calculator 等 AXTitle がないアプリ用。
+export fn ph_click_desc(handle: *anyopaque, role: ?[*:0]const u8, description: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    app.click(.{ .role = span(role), .description = span(description) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// OCR テキスト検索でクリック (auto-wait)。
+export fn ph_click_by_text(handle: *anyopaque, text: [*:0]const u8) c_int {
+    const app = getApp(handle);
+    app.clickByText(std.mem.span(text)) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// テキストフィールドに値を入力 (auto-wait)。
+export fn ph_fill(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, value: [*:0]const u8) c_int {
+    const app = getApp(handle);
+    app.fill(.{ .role = span(role), .title = span(title) }, std.mem.span(value)) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// 要素の AXValue テキストを取得。成功時はテキスト長、失敗時は負のエラーコード。
+export fn ph_get_text(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, out_buf: [*]u8, buf_size: usize) c_int {
+    const app = getApp(handle);
+    const text = app.getText(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    defer c_alloc.free(text);
+
+    if (text.len >= buf_size) {
+        app.setError("buffer too small: need {d}, got {d}", .{ text.len + 1, buf_size });
+        return -10;
+    }
+    @memcpy(out_buf[0..text.len], text);
+    out_buf[text.len] = 0;
+    return @intCast(text.len);
+}
+
+// ================================================================
+// スクリーンショット
+// ================================================================
+
+/// ベースライン比較。match_ratio < threshold なら負のエラーコード。
+export fn ph_assert_screenshot(handle: *anyopaque, name: [*:0]const u8, threshold: f64) c_int {
+    const app = getApp(handle);
+    const result = app.assertScreenshot(std.mem.span(name), threshold) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    if (result.match_ratio < threshold) {
+        app.setError("screenshot mismatch: ratio={d:.4} < threshold={d:.4}", .{ result.match_ratio, threshold });
+        return -2;
+    }
+    return 0;
+}
+
+// ================================================================
+// 待機
+// ================================================================
+
+/// OCR テキスト出現待ち。timeout_ms=0 ならデフォルトタイムアウト使用。
+export fn ph_wait_for_text(handle: *anyopaque, text: [*:0]const u8, timeout_ms: u64) c_int {
+    const app = getApp(handle);
+    const old_timeout = app.timeout_ms;
+    if (timeout_ms > 0) app.setTimeout(timeout_ms);
+    defer app.setTimeout(old_timeout);
+
+    const match = app.waitForText(std.mem.span(text)) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    c_alloc.free(match.text);
+    return 0;
+}
+
+/// 画面安定待ち。timeout_ms=0 ならデフォルトタイムアウト使用。
+export fn ph_wait_for_stable(handle: *anyopaque, timeout_ms: u64) c_int {
+    const app = getApp(handle);
+    const old_timeout = app.timeout_ms;
+    if (timeout_ms > 0) app.setTimeout(timeout_ms);
+    defer app.setTimeout(old_timeout);
+
+    app.waitForStable() catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+// ================================================================
+// 設定・ユーティリティ
+// ================================================================
+
+/// デフォルトタイムアウト (ms) を変更する。
+export fn ph_set_timeout(handle: *anyopaque, timeout_ms: u64) void {
+    const app = getApp(handle);
+    app.setTimeout(timeout_ms);
+}
+
+/// 最後のエラーメッセージを返す。エラーがなければ null。
+export fn ph_last_error(handle: *anyopaque) ?[*:0]const u8 {
+    const app = getApp(handle);
+    return app.getLastError();
+}
+
+// ================================================================
+// アプリ起動・終了
+// ================================================================
+
+/// アプリ名で起動し、opaque handle を返す。失敗時は null。
+export fn ph_app_launch(app_name: [*:0]const u8) ?*anyopaque {
+    const app = c_alloc.create(App) catch return null;
+    app.* = App.launch(c_alloc, std.mem.span(app_name)) catch {
+        c_alloc.destroy(app);
+        return null;
+    };
+    return @ptrCast(app);
+}
+
+/// アプリを終了する (SIGTERM)。
+export fn ph_app_terminate(handle: *anyopaque) c_int {
+    const app = getApp(handle);
+    app.terminate() catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+// ================================================================
+// フォーカス・ウィンドウ
+// ================================================================
+
+/// 要素にフォーカスを設定する (AXFocused = true)。
+export fn ph_focus(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    app.focusElement(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// ウィンドウを前面に出す。
+export fn ph_raise_window(handle: *anyopaque) c_int {
+    const app = getApp(handle);
+    app.raiseWindow() catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+// ================================================================
+// キーボード
+// ================================================================
+
+/// キーを押す。flags: 1=Shift, 2=Ctrl, 4=Alt, 8=Cmd。
+export fn ph_press(handle: *anyopaque, key_name: [*:0]const u8, flags: u32) c_int {
+    const app = getApp(handle);
+    const modifiers = keyboard.Modifiers{
+        .shift = (flags & 1) != 0,
+        .control = (flags & 2) != 0,
+        .alt = (flags & 4) != 0,
+        .command = (flags & 8) != 0,
+    };
+    app.press(std.mem.span(key_name), modifiers) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// 文字列をタイプする。
+export fn ph_type_text(handle: *anyopaque, text: [*:0]const u8) c_int {
+    const app = getApp(handle);
+    app.typeText(std.mem.span(text)) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+// ================================================================
+// スクロール
+// ================================================================
+
+/// スクロールイベントを送信する。
+export fn ph_scroll(handle: *anyopaque, delta_x: i32, delta_y: i32) c_int {
+    const app = getApp(handle);
+    app.scroll(delta_x, delta_y) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+// ================================================================
+// 要素状態
+// ================================================================
+
+/// 要素が有効か。1=true, 0=false, 負=エラー。
+export fn ph_is_enabled(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    const result = app.isEnabled(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return if (result) 1 else 0;
+}
+
+/// 要素がフォーカスを持っているか。1=true, 0=false, 負=エラー。
+export fn ph_is_focused(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    const result = app.isFocused(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return if (result) 1 else 0;
+}
+
+/// 要素が可視か。1=true, 0=false, 負=エラー。
+export fn ph_is_visible(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    const result = app.isVisible(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return if (result) 1 else 0;
+}
+
+/// チェックボックスがチェック状態か。1=true, 0=false, 負=エラー。
+export fn ph_is_checked(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
+    const app = getApp(handle);
+    const result = app.isChecked(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return if (result) 1 else 0;
+}
+
+// ================================================================
+// リトライ付きアサーション
+// ================================================================
+
+/// 要素の AXValue が期待値になるまで待機する (auto-retry)。
+export fn ph_expect_text(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, expected: [*:0]const u8, timeout_ms: u64) c_int {
+    const app = getApp(handle);
+    const old_timeout = app.timeout_ms;
+    if (timeout_ms > 0) app.setTimeout(timeout_ms);
+    defer app.setTimeout(old_timeout);
+
+    app.expectText(.{ .role = span(role), .title = span(title) }, std.mem.span(expected)) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// 要素の AXTitle が期待値になるまで待機する (auto-retry)。
+export fn ph_expect_title(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, expected: [*:0]const u8, timeout_ms: u64) c_int {
+    const app = getApp(handle);
+    const old_timeout = app.timeout_ms;
+    if (timeout_ms > 0) app.setTimeout(timeout_ms);
+    defer app.setTimeout(old_timeout);
+
+    app.expectTitle(.{ .role = span(role), .title = span(title) }, std.mem.span(expected)) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// 要素が有効 (enabled) になるまで待機する (auto-retry)。
+export fn ph_expect_enabled(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, timeout_ms: u64) c_int {
+    const app = getApp(handle);
+    const old_timeout = app.timeout_ms;
+    if (timeout_ms > 0) app.setTimeout(timeout_ms);
+    defer app.setTimeout(old_timeout);
+
+    app.expectEnabled(.{ .role = span(role), .title = span(title) }) catch |e| {
+        app.setError("{s}", .{@errorName(e)});
+        return errToCode(e);
+    };
+    return 0;
+}

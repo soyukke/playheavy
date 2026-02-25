@@ -1,0 +1,121 @@
+const std = @import("std");
+const c = @import("ax/bindings.zig");
+const cf = @import("ax/cf.zig");
+
+pub const CaptureResult = struct {
+    image: c.CGImageRef,
+
+    pub fn deinit(self: CaptureResult) void {
+        c.CGImageRelease(self.image);
+    }
+};
+
+pub const PngData = struct {
+    data_ref: c.CFMutableDataRef,
+
+    pub fn slice(self: PngData) []const u8 {
+        const ptr = c.CFDataGetBytePtr(self.data_ref);
+        const len: usize = @intCast(c.CFDataGetLength(self.data_ref));
+        return ptr[0..len];
+    }
+
+    pub fn deinit(self: PngData) void {
+        cf.release(self.data_ref);
+    }
+};
+
+/// 画面収録の権限があるかチェックする (macOS 11.0+)。
+pub fn hasScreenCaptureAccess() bool {
+    return c.CGPreflightScreenCaptureAccess();
+}
+
+/// 画面収録の権限を要求する (macOS 11.0+)。
+/// 権限ダイアログを表示し、結果を返す。
+pub fn requestScreenCaptureAccess() bool {
+    return c.CGRequestScreenCaptureAccess();
+}
+
+/// CGWindowListCreateImage でウィンドウをキャプチャする。
+/// CGRectNull (infinity origin, zero size) でウィンドウ全体をキャプチャ。
+pub fn captureWindow(window_id: c.CGWindowID) !CaptureResult {
+    const cg_rect_null = c.CGRect{
+        .origin = .{ .x = std.math.inf(f64), .y = std.math.inf(f64) },
+        .size = .{ .width = 0, .height = 0 },
+    };
+
+    const image = c.CGWindowListCreateImage(
+        cg_rect_null,
+        c.kCGWindowListOptionIncludingWindow,
+        window_id,
+        c.kCGWindowImageBoundsIgnoreFraming | c.kCGWindowImageNominalResolution,
+    ) orelse return error.CaptureFailure;
+
+    return .{ .image = image };
+}
+
+/// CGImage を PNG バイト列に変換する (ImageIO 使用)。
+pub fn imageToPng(image: c.CGImageRef) !PngData {
+    const data = c.CFDataCreateMutable(c.kCFAllocatorDefault, 0) orelse
+        return error.Failure;
+    errdefer cf.release(data);
+
+    const png_type = cf.createString("public.png") orelse return error.Failure;
+    defer cf.release(png_type);
+
+    const dest = c.CGImageDestinationCreateWithData(
+        data,
+        png_type,
+        1,
+        null,
+    ) orelse return error.Failure;
+    defer cf.release(dest);
+
+    c.CGImageDestinationAddImage(dest, image, null);
+
+    if (c.CGImageDestinationFinalize(dest) == 0)
+        return error.Failure;
+
+    return .{ .data_ref = data };
+}
+
+/// PNG データを base64 エンコードして writer にストリーミング書き出しする。
+pub fn writeBase64(writer: *std.Io.Writer, data: []const u8) !void {
+    const encoder = std.base64.standard.Encoder;
+    const chunk_size = 3072; // 3の倍数 (base64 パディングなし)
+
+    var offset: usize = 0;
+    while (offset < data.len) {
+        const end = @min(offset + chunk_size, data.len);
+        const chunk = data[offset..end];
+
+        var buf: [4096]u8 = undefined; // 3072 * 4/3 = 4096
+        const encoded_len = encoder.calcSize(chunk.len);
+        const encoded = encoder.encode(buf[0..encoded_len], chunk);
+        try writer.writeAll(encoded);
+
+        offset = end;
+    }
+}
+
+// --- テスト ---
+
+test "writeBase64: 空データ" {
+    var a: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer a.deinit();
+    try writeBase64(&a.writer, "");
+    try std.testing.expectEqualStrings("", a.written());
+}
+
+test "writeBase64: 短いデータ" {
+    var a: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer a.deinit();
+    try writeBase64(&a.writer, "Hello");
+    try std.testing.expectEqualStrings("SGVsbG8=", a.written());
+}
+
+test "writeBase64: 3の倍数バイト" {
+    var a: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer a.deinit();
+    try writeBase64(&a.writer, "abc"); // 3バイト → パディングなし
+    try std.testing.expectEqualStrings("YWJj", a.written());
+}
