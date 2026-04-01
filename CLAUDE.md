@@ -38,11 +38,12 @@ Zig 0.15.2 を使用。Nix 環境では `nix develop` で Zig + ZLS が利用可
 - `src/ax/cf.zig` — CoreFoundation ユーティリティ (CFString ↔ Zig slice 変換、retain/release)
 - `src/ax/errors.zig` — AXError (i32) → Zig error 変換
 - `src/json.zig` — Element ツリーの JSON ストリーミング出力 (DOM 構築しない)
-- `src/screenshot.zig` — CGWindowListCreateImage でキャプチャ → ImageIO で PNG → Base64 ストリーミング出力
+- `src/screenshot.zig` — CGWindowListCreateImage でキャプチャ → ImageIO で PNG → Base64 ストリーミング出力。PID → WindowID 検索 (CGWindowListCopyWindowInfo) にも対応
 - `src/query.zig` — E2E テスト DSL (findElement, findAll, assert*, click, focus, raise, setValue)
+- `src/keyboard.zig` — キーボードイベント送信 (press, hotkey, typeText)
 - `src/app.zig` — 高レベル App API (auto-wait、Selector ベース操作)
 - `src/capi.zig` — C ABI エクスポート (Python バインディング用)
-- `src/protocol.zig` — Inspector プロトコル (改行区切り JSON over TCP)
+- `src/protocol.zig` — Inspector プロトコル (JSON-RPC 2.0 over TCP)
 - `src/inspector.zig` — Inspector SDK サーバー (テスト対象アプリに組み込む)
 - `python/playheavy/trace.py` — テストレポート HTML 生成 (複数テストケース・スクリーンショット対応)
 

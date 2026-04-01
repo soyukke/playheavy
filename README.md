@@ -5,7 +5,7 @@ E2E testing library for macOS native apps. Automate and verify GUI interactions 
 ## Features
 
 - **Accessibility API** based — search and interact with standard macOS app UI elements
-- **Inspector Protocol** — test AX-incompatible apps (games, custom renderers) via TCP with custom method handlers, properties, and event subscriptions
+- **Inspector Protocol** — test AX-incompatible apps (games, custom renderers) via JSON-RPC 2.0 over TCP with custom method handlers, properties, and event subscriptions
 - **Playwright-style API** — auto-wait, Locator pattern, expect assertions
 - **Visual Regression** — pixel-level screenshot comparison with diff heatmaps
 - **OCR** — Vision Framework text recognition and click-by-text
@@ -212,7 +212,7 @@ playheavy/
 │   ├── wait.zig             # Wait strategies
 │   ├── inspector.zig        # Inspector SDK (embed in target app)
 │   ├── inspector_client.zig # Inspector client (test side)
-│   └── protocol.zig         # Inspector TCP protocol
+│   └── protocol.zig         # Inspector JSON-RPC 2.0 protocol
 └── python/
     └── playheavy/
         ├── __init__.py       # Python API

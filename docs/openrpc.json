@@ -1,0 +1,438 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "playheavy Inspector Protocol",
+    "version": "2.0.0",
+    "description": "playheavy Inspector SDK とテストランナー間の JSON-RPC 2.0 over TCP 通信プロトコル。ゲームやカスタム描画アプリの UI テストを可能にする。",
+    "license": {
+      "name": "MIT"
+    }
+  },
+  "servers": [
+    {
+      "name": "default",
+      "url": "tcp://127.0.0.1:9274",
+      "summary": "ローカル Inspector サーバー (改行区切り JSON-RPC 2.0 over TCP)"
+    }
+  ],
+  "methods": [
+    {
+      "name": "ping",
+      "summary": "死活確認",
+      "params": [],
+      "result": {
+        "name": "PingResult",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "ok": { "type": "boolean", "const": true }
+          },
+          "required": ["ok"]
+        }
+      }
+    },
+    {
+      "name": "health",
+      "summary": "ヘルスチェック。アプリの初期化完了状態、アクティブ要素数、プロセス ID を返す",
+      "params": [],
+      "result": {
+        "name": "HealthResult",
+        "schema": {
+          "$ref": "#/components/schemas/HealthResult"
+        }
+      }
+    },
+    {
+      "name": "list",
+      "summary": "すべてのアクティブな登録要素を取得する",
+      "params": [],
+      "result": {
+        "name": "ElementList",
+        "schema": {
+          "$ref": "#/components/schemas/ElementList"
+        }
+      }
+    },
+    {
+      "name": "find",
+      "summary": "条件に一致する最初の要素を返す",
+      "params": [
+        {
+          "name": "role",
+          "required": false,
+          "schema": { "$ref": "#/components/schemas/Role" },
+          "summary": "ロールでフィルタ"
+        },
+        {
+          "name": "name",
+          "required": false,
+          "schema": { "type": "string" },
+          "summary": "名前で完全一致フィルタ"
+        }
+      ],
+      "result": {
+        "name": "ElementInfo",
+        "schema": {
+          "$ref": "#/components/schemas/ElementInfo"
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/NotFound" }
+      ]
+    },
+    {
+      "name": "find_all",
+      "summary": "条件に一致するすべての要素を返す",
+      "params": [
+        {
+          "name": "role",
+          "required": false,
+          "schema": { "$ref": "#/components/schemas/Role" },
+          "summary": "ロールでフィルタ"
+        },
+        {
+          "name": "name",
+          "required": false,
+          "schema": { "type": "string" },
+          "summary": "名前で完全一致フィルタ"
+        }
+      ],
+      "result": {
+        "name": "ElementList",
+        "schema": {
+          "$ref": "#/components/schemas/ElementList"
+        }
+      }
+    },
+    {
+      "name": "click",
+      "summary": "要素の中心座標を返す。クライアント側で CGEvent を使ってクリックを実行する",
+      "params": [
+        {
+          "name": "eid",
+          "required": true,
+          "schema": { "type": "integer", "minimum": 0 },
+          "summary": "クリック対象の要素 ID"
+        }
+      ],
+      "result": {
+        "name": "ClickResult",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "x": { "type": "number", "description": "クリック先の X 座標 (要素の中心)" },
+            "y": { "type": "number", "description": "クリック先の Y 座標 (要素の中心)" }
+          },
+          "required": ["x", "y"]
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidEid" }
+      ]
+    },
+    {
+      "name": "get_text",
+      "summary": "要素のテキストを取得する",
+      "params": [
+        {
+          "name": "eid",
+          "required": true,
+          "schema": { "type": "integer", "minimum": 0 },
+          "summary": "対象の要素 ID"
+        }
+      ],
+      "result": {
+        "name": "TextResult",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "text": { "type": "string" }
+          },
+          "required": ["text"]
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidEid" }
+      ]
+    },
+    {
+      "name": "fill",
+      "summary": "要素のテキストを置換する。text_changed イベントが発火する",
+      "params": [
+        {
+          "name": "eid",
+          "required": true,
+          "schema": { "type": "integer", "minimum": 0 },
+          "summary": "対象の要素 ID"
+        },
+        {
+          "name": "value",
+          "required": true,
+          "schema": { "type": "string" },
+          "summary": "設定するテキスト"
+        }
+      ],
+      "result": {
+        "name": "EmptyResult",
+        "schema": { "type": "object" }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidEid" },
+        { "$ref": "#/components/errors/InvalidParams" }
+      ]
+    },
+    {
+      "name": "type_text",
+      "summary": "テキストを要素に追記する。text_changed イベントが発火する",
+      "params": [
+        {
+          "name": "text",
+          "required": true,
+          "schema": { "type": "string" },
+          "summary": "追記するテキスト"
+        },
+        {
+          "name": "eid",
+          "required": false,
+          "schema": { "type": "integer", "minimum": 0 },
+          "summary": "対象の要素 ID。省略時は最初の text_field"
+        }
+      ],
+      "result": {
+        "name": "EmptyResult",
+        "schema": { "type": "object" }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidEid" },
+        { "$ref": "#/components/errors/NoTextField" },
+        { "$ref": "#/components/errors/InvalidParams" }
+      ]
+    },
+    {
+      "name": "screenshot",
+      "summary": "スクリーンショットを撮影し、Base64 エンコードした PNG を返す",
+      "params": [],
+      "result": {
+        "name": "ScreenshotResult",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "image": { "type": "string", "description": "Base64 エンコードされた PNG データ" }
+          },
+          "required": ["image"]
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/ScreenshotFailed" },
+        { "$ref": "#/components/errors/ScreenshotReadFailed" },
+        { "$ref": "#/components/errors/ScreenshotTooLarge" }
+      ]
+    },
+    {
+      "name": "subscribe",
+      "summary": "イベントを購読する。購読後、該当イベント発生時にプッシュ通知される",
+      "params": [
+        {
+          "name": "event",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/EventKind" },
+          "summary": "イベント種類"
+        },
+        {
+          "name": "eid",
+          "required": false,
+          "schema": { "type": "integer", "minimum": 0 },
+          "summary": "特定要素のみ監視する場合の要素 ID。省略時は全要素"
+        }
+      ],
+      "result": {
+        "name": "EmptyResult",
+        "schema": { "type": "object" }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/UnknownEvent" }
+      ]
+    },
+    {
+      "name": "unsubscribe",
+      "summary": "イベント購読を解除する",
+      "params": [
+        {
+          "name": "event",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/EventKind" },
+          "summary": "解除するイベント種類"
+        }
+      ],
+      "result": {
+        "name": "EmptyResult",
+        "schema": { "type": "object" }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/UnknownEvent" }
+      ]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Role": {
+        "type": "string",
+        "enum": ["button", "text", "text_field", "image", "group", "window", "custom"],
+        "description": "UI 要素のロール"
+      },
+      "EventKind": {
+        "type": "string",
+        "enum": ["element_added", "element_removed", "text_changed", "bounds_changed", "property_changed"],
+        "description": "イベント種類"
+      },
+      "ElementInfo": {
+        "type": "object",
+        "description": "要素情報",
+        "properties": {
+          "eid": { "type": "integer", "minimum": 0, "description": "要素 ID" },
+          "role": { "$ref": "#/components/schemas/Role" },
+          "name": { "type": "string", "description": "要素名" },
+          "x": { "type": "number", "description": "矩形の X 座標 (スクリーン座標)" },
+          "y": { "type": "number", "description": "矩形の Y 座標" },
+          "w": { "type": "number", "description": "矩形の幅" },
+          "h": { "type": "number", "description": "矩形の高さ" },
+          "text": { "type": "string", "description": "テキスト内容" }
+        },
+        "required": ["eid", "role", "name", "x", "y", "w", "h", "text"],
+        "additionalProperties": { "type": "string", "description": "カスタムプロパティ" }
+      },
+      "ElementList": {
+        "type": "object",
+        "properties": {
+          "elements": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ElementInfo" }
+          }
+        },
+        "required": ["elements"]
+      },
+      "HealthResult": {
+        "type": "object",
+        "properties": {
+          "ready": { "type": "boolean", "description": "アプリが初期化完了しているか" },
+          "element_count": { "type": "integer", "minimum": 0, "description": "アクティブな登録要素数" },
+          "pid": { "type": "integer", "description": "サーバープロセスの PID" }
+        },
+        "required": ["ready", "element_count", "pid"]
+      }
+    },
+    "errors": {
+      "NotFound": {
+        "code": 1,
+        "message": "not found",
+        "data": "条件に一致する要素がない"
+      },
+      "InvalidEid": {
+        "code": 2,
+        "message": "invalid eid",
+        "data": "指定された eid が範囲外またはアクティブでない"
+      },
+      "NoTextField": {
+        "code": 3,
+        "message": "no text_field element",
+        "data": "type_text で eid 省略時に text_field 要素がない"
+      },
+      "UnknownEvent": {
+        "code": 4,
+        "message": "unknown event",
+        "data": "無効なイベント種類"
+      },
+      "ScreenshotFailed": {
+        "code": 5,
+        "message": "screencapture failed",
+        "data": "screencapture コマンドの実行失敗"
+      },
+      "ScreenshotReadFailed": {
+        "code": 6,
+        "message": "cannot read screenshot",
+        "data": "スクリーンショットファイルの読み込み失敗"
+      },
+      "ScreenshotTooLarge": {
+        "code": 7,
+        "message": "screenshot too large",
+        "data": "スクリーンショットが 10MB を超えた"
+      },
+      "ParseError": {
+        "code": -32700,
+        "message": "Parse error",
+        "data": "JSON パースエラー"
+      },
+      "MethodNotFound": {
+        "code": -32601,
+        "message": "unknown method",
+        "data": "未登録のメソッド名"
+      },
+      "InvalidParams": {
+        "code": -32602,
+        "message": "Invalid params",
+        "data": "必須パラメータが欠落"
+      },
+      "InternalError": {
+        "code": -32603,
+        "message": "Internal error",
+        "data": "内部エラー (メモリ確保失敗等)"
+      }
+    }
+  },
+  "x-notifications": [
+    {
+      "name": "event.element_added",
+      "summary": "要素が追加された",
+      "params": { "$ref": "#/x-notification-schemas/EventNotificationParams" }
+    },
+    {
+      "name": "event.element_removed",
+      "summary": "要素が削除された",
+      "params": { "$ref": "#/x-notification-schemas/EventNotificationParams" }
+    },
+    {
+      "name": "event.text_changed",
+      "summary": "テキストが変更された",
+      "params": { "$ref": "#/x-notification-schemas/EventNotificationParams" }
+    },
+    {
+      "name": "event.bounds_changed",
+      "summary": "座標/サイズが変更された",
+      "params": { "$ref": "#/x-notification-schemas/EventNotificationParams" }
+    },
+    {
+      "name": "event.property_changed",
+      "summary": "カスタムプロパティが変更された",
+      "params": { "$ref": "#/x-notification-schemas/PropertyChangedParams" }
+    }
+  ],
+  "x-notification-schemas": {
+    "EventNotificationParams": {
+      "type": "object",
+      "description": "イベント通知の params。JSON-RPC 2.0 Notification として id なしで送信される",
+      "properties": {
+        "eid": { "type": "integer", "minimum": 0 },
+        "role": { "$ref": "#/components/schemas/Role" },
+        "name": { "type": "string" },
+        "text": { "type": "string" }
+      },
+      "required": ["eid", "role", "name", "text"],
+      "additionalProperties": { "type": "string" }
+    },
+    "PropertyChangedParams": {
+      "type": "object",
+      "description": "property_changed イベントの params",
+      "allOf": [
+        { "$ref": "#/x-notification-schemas/EventNotificationParams" },
+        {
+          "type": "object",
+          "properties": {
+            "key": { "type": "string", "description": "変更されたプロパティのキー" },
+            "value": { "type": "string", "description": "変更後の値" }
+          },
+          "required": ["key", "value"]
+        }
+      ]
+    }
+  }
+}

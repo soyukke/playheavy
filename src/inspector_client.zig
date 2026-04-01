@@ -1,6 +1,6 @@
 // Inspector クライアント — playheavy テスト側から Inspector SDK に接続
 //
-// TCP 経由で Inspector に接続し、UI 要素の検索・操作を行う。
+// JSON-RPC 2.0 over TCP で Inspector に接続し、UI 要素の検索・操作を行う。
 // メソッド: ping, health, waitUntilReady, list, find, findAll, click, getText,
 //          fill, typeText (eid 対応), subscribe, unsubscribe (イベント購読),
 //          sendCustom (カスタムメソッド呼び出し)
@@ -31,25 +31,62 @@ pub const InspectorClient = struct {
         std.posix.close(self.fd);
     }
 
+    fn readResponseLine(self: *InspectorClient, buf: []u8, expected_id: i64) ![]const u8 {
+        while (true) {
+            const line = try protocol.readLine(self.fd, buf);
+
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{}) catch
+                return error.InvalidResponse;
+            if (parsed != .object) return error.InvalidResponse;
+
+            const obj = parsed.object;
+            if (obj.get("method")) |method_val| switch (method_val) {
+                .string => |method| {
+                    if (std.mem.startsWith(u8, method, "event.") and obj.get("id") == null) {
+                        continue;
+                    }
+                },
+                else => {},
+            };
+
+            const resp = try protocol.parseResponse(arena.allocator(), line);
+            if (resp.id != expected_id) return error.UnexpectedResponse;
+            return line;
+        }
+    }
+
     /// 死活確認。
     pub fn ping(self: *InspectorClient) !bool {
         var buf: [256]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"ping\"}}", .{self.nextId()});
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"ping","id":{d}}}
+        , .{id});
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
-        return std.mem.indexOf(u8, resp, "\"ok\":true") != null;
+        const line = try self.readResponseLine(&resp_buf, id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = protocol.parseResponse(arena.allocator(), line) catch return false;
+        return !resp.isError();
     }
 
     /// 全登録要素を取得 (JSON 生レスポンスを返す)。
     pub fn listRaw(self: *InspectorClient) ![]const u8 {
         var buf: [256]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"list\"}}", .{self.nextId()});
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"list","id":{d}}}
+        , .{id});
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [8192]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
+        const resp = try self.readResponseLine(&resp_buf, id);
         return self.allocator.dupe(u8, resp);
     }
 
@@ -57,48 +94,61 @@ pub const InspectorClient = struct {
     pub fn find(self: *InspectorClient, role: ?protocol.Role, name: ?[]const u8) !FindResult {
         var buf: [512]u8 = undefined;
         var offset: usize = 0;
+        const id = self.nextId();
 
-        offset += (try std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"method\":\"find\"", .{self.nextId()})).len;
+        offset += (try std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","method":"find","params":{{
+        , .{})).len;
+
+        var first = true;
         if (role) |r| {
-            offset += (try std.fmt.bufPrint(buf[offset..], ",\"role\":\"{s}\"", .{r.toString()})).len;
+            offset += (try std.fmt.bufPrint(buf[offset..], "\"role\":\"{s}\"", .{r.toString()})).len;
+            first = false;
         }
         if (name) |n| {
-            offset += (try std.fmt.bufPrint(buf[offset..], ",\"name\":\"{s}\"", .{n})).len;
+            if (!first) {
+                buf[offset] = ',';
+                offset += 1;
+            }
+            offset += (try std.fmt.bufPrint(buf[offset..], "\"name\":\"{s}\"", .{n})).len;
         }
-        buf[offset] = '}';
-        offset += 1;
+        offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
 
         try protocol.writeLine(self.fd, buf[0..offset]);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
+        const line = try self.readResponseLine(&resp_buf, id);
 
-        // エラーチェック
-        if (std.mem.indexOf(u8, resp, "\"error\":") != null) {
-            return error.NotFound;
-        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
 
-        // eid を抽出
-        const eid = extractInt(resp, "\"eid\":");
+        if (resp.isError()) return error.NotFound;
+
+        const eid = protocol.getInt(resp.result, "eid") orelse return error.NotFound;
         return .{ .eid = @intCast(@max(0, eid)) };
     }
 
     /// 要素をクリックする (Inspector から座標を取得し、CGEvent でクリック)。
     pub fn click(self: *InspectorClient, eid: usize) !void {
         var buf: [256]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"click\",\"eid\":{d}}}", .{ self.nextId(), eid });
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"click","params":{{"eid":{d}}},"id":{d}}}
+        , .{ eid, id });
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
+        const line = try self.readResponseLine(&resp_buf, id);
 
-        if (std.mem.indexOf(u8, resp, "\"error\":") != null) {
-            return error.ClickFailed;
-        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
 
-        // レスポンスから座標を取得してクリック
-        const x = extractFloat(resp, "\"x\":");
-        const y = extractFloat(resp, "\"y\":");
+        if (resp.isError()) return error.ClickFailed;
+
+        const x = protocol.getFloat(resp.result, "x") orelse return error.ClickFailed;
+        const y = protocol.getFloat(resp.result, "y") orelse return error.ClickFailed;
         try mouse.clickAt(x, y);
     }
 
@@ -111,17 +161,22 @@ pub const InspectorClient = struct {
     /// 要素のテキストを取得する。返り値は caller が allocator.free する。
     pub fn getText(self: *InspectorClient, eid: usize) ![]const u8 {
         var buf: [256]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"get_text\",\"eid\":{d}}}", .{ self.nextId(), eid });
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"get_text","params":{{"eid":{d}}},"id":{d}}}
+        , .{ eid, id });
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
+        const line = try self.readResponseLine(&resp_buf, id);
 
-        if (std.mem.indexOf(u8, resp, "\"error\":") != null) {
-            return error.GetTextFailed;
-        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
 
-        const text = extractString(resp, "\"text\":\"") orelse return error.GetTextFailed;
+        if (resp.isError()) return error.GetTextFailed;
+
+        const text = protocol.getStr(resp.result, "text") orelse return error.GetTextFailed;
         return self.allocator.dupe(u8, text);
     }
 
@@ -135,82 +190,115 @@ pub const InspectorClient = struct {
     pub fn findAllRaw(self: *InspectorClient, role: ?protocol.Role, name: ?[]const u8) ![]const u8 {
         var buf: [512]u8 = undefined;
         var offset: usize = 0;
+        const id = self.nextId();
 
-        offset += (try std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"method\":\"find_all\"", .{self.nextId()})).len;
+        offset += (try std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","method":"find_all","params":{{
+        , .{})).len;
+
+        var first = true;
         if (role) |r| {
-            offset += (try std.fmt.bufPrint(buf[offset..], ",\"role\":\"{s}\"", .{r.toString()})).len;
+            offset += (try std.fmt.bufPrint(buf[offset..], "\"role\":\"{s}\"", .{r.toString()})).len;
+            first = false;
         }
         if (name) |n| {
-            offset += (try std.fmt.bufPrint(buf[offset..], ",\"name\":\"{s}\"", .{n})).len;
+            if (!first) {
+                buf[offset] = ',';
+                offset += 1;
+            }
+            offset += (try std.fmt.bufPrint(buf[offset..], "\"name\":\"{s}\"", .{n})).len;
         }
-        buf[offset] = '}';
-        offset += 1;
+        offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
 
         try protocol.writeLine(self.fd, buf[0..offset]);
 
         var resp_buf: [8192]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
+        const resp = try self.readResponseLine(&resp_buf, id);
         return self.allocator.dupe(u8, resp);
     }
 
     /// 要素にテキストを設定する。
     pub fn fill(self: *InspectorClient, eid: usize, value: []const u8) !void {
         var buf: [4096]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"fill\",\"eid\":{d},\"value\":\"{s}\"}}", .{ self.nextId(), eid, value });
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"fill","params":{{"eid":{d},"value":"{s}"}},"id":{d}}}
+        , .{ eid, value, id });
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
-        if (std.mem.indexOf(u8, resp, "\"error\":") != null) {
-            return error.FillFailed;
-        }
+        const line = try self.readResponseLine(&resp_buf, id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
+        if (resp.isError()) return error.FillFailed;
     }
 
     /// テキストを入力する。eid 指定時はその要素に、省略時は最初の text_field に追記。
     pub fn typeText(self: *InspectorClient, text: []const u8, eid: ?usize) !void {
         var buf: [4096]u8 = undefined;
         var offset: usize = 0;
-        offset += (try std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"method\":\"type_text\",\"text\":\"{s}\"", .{ self.nextId(), text })).len;
+        const id = self.nextId();
+        offset += (try std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","method":"type_text","params":{{"text":"{s}"
+        , .{text})).len;
         if (eid) |e| {
             offset += (try std.fmt.bufPrint(buf[offset..], ",\"eid\":{d}", .{e})).len;
         }
-        buf[offset] = '}';
-        offset += 1;
+        offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
         try protocol.writeLine(self.fd, buf[0..offset]);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
-        if (std.mem.indexOf(u8, resp, "\"error\":") != null) {
-            return error.TypeTextFailed;
-        }
+        const line = try self.readResponseLine(&resp_buf, id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
+        if (resp.isError()) return error.TypeTextFailed;
     }
 
     /// イベントを購読する。
     pub fn subscribe(self: *InspectorClient, event: []const u8, eid: ?usize) !void {
         var buf: [512]u8 = undefined;
         var offset: usize = 0;
+        const id = self.nextId();
 
-        offset += (try std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"method\":\"subscribe\",\"event\":\"{s}\"", .{ self.nextId(), event })).len;
+        offset += (try std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","method":"subscribe","params":{{"event":"{s}"
+        , .{event})).len;
         if (eid) |e| {
             offset += (try std.fmt.bufPrint(buf[offset..], ",\"eid\":{d}", .{e})).len;
         }
-        buf[offset] = '}';
-        offset += 1;
+        offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
 
         try protocol.writeLine(self.fd, buf[0..offset]);
 
         var resp_buf: [4096]u8 = undefined;
-        _ = try protocol.readLine(self.fd, &resp_buf);
+        const line = try self.readResponseLine(&resp_buf, id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
+        if (resp.isError()) return error.SubscribeFailed;
     }
 
     /// イベント購読を解除する。
     pub fn unsubscribe(self: *InspectorClient, event: []const u8) !void {
         var buf: [256]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"unsubscribe\",\"event\":\"{s}\"}}", .{ self.nextId(), event });
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"unsubscribe","params":{{"event":"{s}"}},"id":{d}}}
+        , .{ event, id });
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [4096]u8 = undefined;
-        _ = try protocol.readLine(self.fd, &resp_buf);
+        const line = try self.readResponseLine(&resp_buf, id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
+        if (resp.isError()) return error.UnsubscribeFailed;
     }
 
     /// カスタムメソッドを呼び出す。レスポンスの JSON 生文字列を返す (caller が free)。
@@ -219,36 +307,49 @@ pub const InspectorClient = struct {
     pub fn sendCustom(self: *InspectorClient, method: []const u8, params_json: []const u8) ![]const u8 {
         var buf: [4096]u8 = undefined;
         var offset: usize = 0;
-        offset += (try std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"method\":\"{s}\"", .{ self.nextId(), method })).len;
+        const id = self.nextId();
+        offset += (try std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","method":"{s}"
+        , .{method})).len;
         if (params_json.len > 0) {
-            buf[offset] = ',';
-            offset += 1;
+            offset += (try std.fmt.bufPrint(buf[offset..], ",\"params\":{{", .{})).len;
             @memcpy(buf[offset..][0..params_json.len], params_json);
             offset += params_json.len;
+            buf[offset] = '}';
+            offset += 1;
         }
-        buf[offset] = '}';
-        offset += 1;
+        offset += (try std.fmt.bufPrint(buf[offset..], ",\"id\":{d}}}", .{id})).len;
         try protocol.writeLine(self.fd, buf[0..offset]);
 
         var resp_buf: [8192]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
+        const resp = try self.readResponseLine(&resp_buf, id);
         return self.allocator.dupe(u8, resp);
     }
 
     /// ヘルスチェック。アプリの初期化完了状態と要素数を返す。
     pub fn health(self: *InspectorClient) !HealthResult {
         var buf: [256]u8 = undefined;
-        const req = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"method\":\"health\"}}", .{self.nextId()});
+        const id = self.nextId();
+        const req = try std.fmt.bufPrint(&buf,
+            \\{{"jsonrpc":"2.0","method":"health","id":{d}}}
+        , .{id});
         try protocol.writeLine(self.fd, req);
 
         var resp_buf: [4096]u8 = undefined;
-        const resp = try protocol.readLine(self.fd, &resp_buf);
-        if (std.mem.indexOf(u8, resp, "\"error\":") != null) {
-            return error.HealthFailed;
-        }
-        const ready = if (std.mem.indexOf(u8, resp, "\"ready\":true") != null) true else false;
-        const element_count: usize = @intCast(@max(0, extractInt(resp, "\"element_count\":")));
-        return .{ .ready = ready, .element_count = element_count };
+        const line = try self.readResponseLine(&resp_buf, id);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const resp = try protocol.parseResponse(arena.allocator(), line);
+
+        if (resp.isError()) return error.HealthFailed;
+
+        const result = resp.result orelse return error.HealthFailed;
+        const ready = protocol.getBool(result, "ready") orelse false;
+        const element_count: usize = @intCast(@max(0, protocol.getInt(result, "element_count") orelse 0));
+        const pid_raw = protocol.getInt(result, "pid") orelse 0;
+        const pid: ?i32 = if (pid_raw > 0) @intCast(pid_raw) else null;
+        return .{ .ready = ready, .element_count = element_count, .pid = pid };
     }
 
     /// アプリが ready になるまでポーリング待機する。タイムアウト時はエラー。
@@ -281,36 +382,5 @@ pub const FindResult = struct {
 pub const HealthResult = struct {
     ready: bool,
     element_count: usize,
+    pid: ?i32,
 };
-
-// ================================================================
-// JSON フィールド抽出 (inspector.zig と同じ)
-// ================================================================
-
-fn extractString(json: []const u8, key: []const u8) ?[]const u8 {
-    const start_idx = std.mem.indexOf(u8, json, key) orelse return null;
-    const val_start = start_idx + key.len;
-    if (val_start >= json.len) return null;
-    const val_end = std.mem.indexOfScalarPos(u8, json, val_start, '"') orelse return null;
-    return json[val_start..val_end];
-}
-
-fn extractInt(json: []const u8, key: []const u8) i64 {
-    const start_idx = std.mem.indexOf(u8, json, key) orelse return 0;
-    const val_start = start_idx + key.len;
-    if (val_start >= json.len) return 0;
-    var end = val_start;
-    while (end < json.len and (json[end] >= '0' and json[end] <= '9' or json[end] == '-')) : (end += 1) {}
-    if (end == val_start) return 0;
-    return std.fmt.parseInt(i64, json[val_start..end], 10) catch 0;
-}
-
-fn extractFloat(json: []const u8, key: []const u8) f64 {
-    const start_idx = std.mem.indexOf(u8, json, key) orelse return 0;
-    const val_start = start_idx + key.len;
-    if (val_start >= json.len) return 0;
-    var end = val_start;
-    while (end < json.len and (json[end] >= '0' and json[end] <= '9' or json[end] == '.' or json[end] == '-')) : (end += 1) {}
-    if (end == val_start) return 0;
-    return std.fmt.parseFloat(f64, json[val_start..end]) catch 0;
-}

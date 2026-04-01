@@ -152,6 +152,9 @@ _lib.ph_fill.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctyp
 _lib.ph_get_text.restype = ctypes.c_int
 _lib.ph_get_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
 
+_lib.ph_screenshot_pid.restype = ctypes.c_int
+_lib.ph_screenshot_pid.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+
 _lib.ph_assert_screenshot.restype = ctypes.c_int
 _lib.ph_assert_screenshot.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
 
@@ -400,6 +403,8 @@ class App:
         app._rfile = app._sock.makefile("rb")
         app._next_id = 1
         app._mode = "inspector"
+        app._inspector_pid: int | None = None
+        app._pending_events: list[dict] = []
         return app
 
     def _check(self, rc: int, context: str = ""):
@@ -752,16 +757,49 @@ class App:
     # Inspector プロトコル専用メソッド
     # ================================================================
 
+    def _decode_event_notification(self, msg: dict) -> dict | None:
+        """JSON-RPC Notification を playheavy のイベント辞書に変換する。"""
+        event_method = msg.get("method", "")
+        if isinstance(event_method, str) and event_method.startswith("event.") and "id" not in msg:
+            raw_params = msg.get("params", {})
+            params = dict(raw_params) if isinstance(raw_params, dict) else {"params": raw_params}
+            params["event"] = event_method[6:]
+            return params
+        return None
+
+    def _read_message(self) -> dict | None:
+        line = self._rfile.readline().decode()
+        if not line:
+            return None
+        return json.loads(line)
+
     def _send(self, method: str, **params) -> dict:
-        """Inspector にリクエストを送信し、レスポンスを返す。"""
-        msg = {"id": self._next_id, "method": method, **params}
+        """Inspector に JSON-RPC 2.0 リクエストを送信し、result を返す。"""
+        request_id = self._next_id
+        msg: dict = {"jsonrpc": "2.0", "method": method, "id": request_id}
+        if params:
+            msg["params"] = params
         self._next_id += 1
         self._sock.sendall((json.dumps(msg, separators=(",", ":")) + "\n").encode())
-        line = self._rfile.readline().decode()
-        resp = json.loads(line)
-        if "error" in resp:
-            raise PlayheavyError(resp["error"])
-        return resp
+        while True:
+            resp = self._read_message()
+            if resp is None:
+                raise PlayheavyError("Inspector connection closed")
+            event = self._decode_event_notification(resp)
+            if event is not None:
+                self._pending_events.append(event)
+                continue
+            if resp.get("jsonrpc") != "2.0":
+                raise PlayheavyError(f"invalid JSON-RPC response for {method}")
+            if resp.get("id") != request_id:
+                raise PlayheavyError(f"unexpected response id for {method}: {resp.get('id')}")
+            if "error" in resp:
+                err = resp["error"]
+                raise PlayheavyError(f"[{err['code']}] {err['message']}")
+            result = resp.get("result", {})
+            if not isinstance(result, dict):
+                raise PlayheavyError(f"invalid result type for {method}: {type(result).__name__}")
+            return result
 
     def list_elements(self) -> list[dict]:
         """Inspector に登録された全要素を取得する。"""
@@ -778,10 +816,34 @@ class App:
         return self._send("find", **params)
 
     def screenshot(self) -> bytes:
-        """Inspector 経由でスクリーンショット (PNG) を取得する。"""
+        """スクリーンショット (PNG) を取得する (Inspector モード専用)。
+
+        クライアント側で CGWindowListCreateImage を使用し、
+        テスト対象アプリのウィンドウのみをキャプチャする。
+        サーバー側 screencapture の権限問題を回避する。
+        """
+        if self._inspector_pid is None:
+            resp = self.health()
+            self._inspector_pid = resp.get("pid")
+        if self._inspector_pid:
+            try:
+                return self._screenshot_by_pid(self._inspector_pid)
+            except CaptureError:
+                self._inspector_pid = None
+                raise
+        # PID が取得できない場合はサーバー側にフォールバック
         import base64
         resp = self._send("screenshot")
         return base64.b64decode(resp["image"])
+
+    def _screenshot_by_pid(self, pid: int) -> bytes:
+        """PID 指定でネイティブライブラリ経由のスクリーンショットを取得する。"""
+        buf_size = 10 * 1024 * 1024  # 10MB
+        buf = ctypes.create_string_buffer(buf_size)
+        rc = _lib.ph_screenshot_pid(pid, buf, buf_size)
+        if rc < 0:
+            raise CaptureError(f"screenshot(pid={pid}): error code {rc}")
+        return bytes(buf[:rc])
 
     def find_all(self, *, role: str | None = None, name: str | None = None) -> list[dict]:
         """Inspector で条件に一致する全要素を検索する。"""
@@ -832,15 +894,20 @@ class App:
         raise TimeoutError(f"wait_until_ready: タイムアウト ({timeout_ms}ms)")
 
     def read_event(self, timeout: float = 5.0) -> dict | None:
-        """サーバーからの push イベントを1件読み取る。タイムアウト時は None。"""
+        """サーバーからの JSON-RPC 2.0 Notification イベントを1件読み取る。タイムアウト時は None。"""
+        if self._pending_events:
+            return self._pending_events.pop(0)
         import select
         ready, _, _ = select.select([self._sock], [], [], timeout)
         if not ready:
             return None
-        line = self._rfile.readline().decode()
-        if not line:
+        msg = self._read_message()
+        if msg is None:
             return None
-        return json.loads(line)
+        event = self._decode_event_notification(msg)
+        if event is not None:
+            return event
+        return msg
 
     # ================================================================
 

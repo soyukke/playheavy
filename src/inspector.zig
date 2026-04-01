@@ -1,7 +1,7 @@
 // Inspector SDK — テスト対象アプリに組み込むサーバー
 //
 // ゲームやカスタム描画アプリに組み込み、UI 要素を登録・操作する。
-// playheavy テストランナーから TCP 経由でクエリ・操作を受け付ける。
+// playheavy テストランナーから JSON-RPC 2.0 over TCP でクエリ・操作を受け付ける。
 //
 // プロトコルメソッド:
 //   ping, health, list, find, find_all, click, get_text, fill, type_text,
@@ -225,8 +225,10 @@ pub const Inspector = struct {
         // 既存キーを検索
         for (elem.properties) |*prop| {
             if (std.mem.eql(u8, prop.key, key)) {
-                if (prop.value.len > 0) self.allocator.free(prop.value);
-                prop.value = try self.allocator.dupe(u8, value);
+                const old_value = prop.value;
+                const new_value = try self.allocator.dupe(u8, value);
+                prop.value = new_value;
+                if (old_value.len > 0) self.allocator.free(old_value);
                 self.notifyPropertyChanged(eid, key, value);
                 return;
             }
@@ -242,7 +244,7 @@ pub const Inspector = struct {
         };
         if (old_props.len > 0) self.allocator.free(old_props);
         elem.properties = new_props;
-        self.notifyEventExtra(.property_changed, eid, key, value);
+        self.notifyPropertyChanged(eid, key, value);
     }
 
     /// 要素を無効化する。
@@ -310,70 +312,76 @@ pub const Inspector = struct {
             var read_buf: [4096]u8 = undefined;
             const line = protocol.readLine(fd, &read_buf) catch return;
 
-            // screenshot は大きなレスポンスを返すため、直接 fd に書き込む
-            if (extractString(line, "\"method\":\"")) |method| {
-                if (std.mem.eql(u8, method, "screenshot")) {
-                    self.handleScreenshotDirect(fd, line) catch {};
-                    continue;
-                }
-            }
-
             var resp_buf: [8192]u8 = undefined;
             const response = self.processRequest(fd, line, &resp_buf) catch continue;
-            protocol.writeLine(fd, response) catch return;
+
+            // screenshot は大きなレスポンスを直接 fd に書き込み済みなので null が返る
+            if (response.len > 0) {
+                protocol.writeLine(fd, response) catch return;
+            }
         }
     }
 
     fn processRequest(self: *Inspector, conn_fd: std.posix.socket_t, line: []const u8, resp_buf: []u8) ![]const u8 {
-        // 最小限の JSON パース (std.json 非依存)
-        const id = extractInt(line, "\"id\":");
-        const method = extractString(line, "\"method\":\"") orelse return error.InvalidMessage;
+        // JSON-RPC 2.0 リクエストを std.json でパース
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+
+        const req = protocol.parseRequest(arena.allocator(), line) catch
+            return protocol.fmtError(resp_buf, 0, protocol.ErrorCode.PARSE_ERROR, "Parse error");
+
+        const id = req.id;
+        const method = req.method;
+        const params = req.params;
 
         if (std.mem.eql(u8, method, "ping")) {
-            return protocol.fmtOk(resp_buf, id);
+            return protocol.fmtResult(resp_buf, id,
+                \\{"ok":true}
+            );
         } else if (std.mem.eql(u8, method, "health")) {
             return self.handleHealth(resp_buf, id);
         } else if (std.mem.eql(u8, method, "list")) {
             return self.handleList(resp_buf, id);
         } else if (std.mem.eql(u8, method, "find")) {
-            const role_str = extractString(line, "\"role\":\"");
-            const name = extractString(line, "\"name\":\"");
-            return self.handleFind(resp_buf, id, role_str, name);
+            return self.handleFind(resp_buf, id, protocol.getStr(params, "role"), protocol.getStr(params, "name"));
         } else if (std.mem.eql(u8, method, "find_all")) {
-            const role_str = extractString(line, "\"role\":\"");
-            const name = extractString(line, "\"name\":\"");
-            return self.handleFindAll(resp_buf, id, role_str, name);
+            return self.handleFindAll(resp_buf, id, protocol.getStr(params, "role"), protocol.getStr(params, "name"));
         } else if (std.mem.eql(u8, method, "click")) {
-            const eid: usize = @intCast(@max(0, extractInt(line, "\"eid\":")));
+            const eid: usize = @intCast(@max(0, protocol.getInt(params, "eid") orelse 0));
             return self.handleClick(resp_buf, id, eid);
         } else if (std.mem.eql(u8, method, "get_text")) {
-            const eid: usize = @intCast(@max(0, extractInt(line, "\"eid\":")));
+            const eid: usize = @intCast(@max(0, protocol.getInt(params, "eid") orelse 0));
             return self.handleGetText(resp_buf, id, eid);
         } else if (std.mem.eql(u8, method, "fill")) {
-            const eid: usize = @intCast(@max(0, extractInt(line, "\"eid\":")));
-            const value = extractString(line, "\"value\":\"") orelse return protocol.fmtError(resp_buf, id, "missing value");
+            const eid: usize = @intCast(@max(0, protocol.getInt(params, "eid") orelse 0));
+            const value = protocol.getStr(params, "value") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing value");
             return self.handleFill(resp_buf, id, eid, value);
         } else if (std.mem.eql(u8, method, "type_text")) {
-            const text = extractString(line, "\"text\":\"") orelse return protocol.fmtError(resp_buf, id, "missing text");
-            const eid_raw = extractInt(line, "\"eid\":");
-            const eid_opt: ?usize = if (std.mem.indexOf(u8, line, "\"eid\":") != null) @intCast(@max(0, eid_raw)) else null;
+            const text = protocol.getStr(params, "text") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing text");
+            const eid_opt: ?usize = if (protocol.getInt(params, "eid")) |e| @intCast(@max(0, e)) else null;
             return self.handleTypeText(resp_buf, id, text, eid_opt);
         } else if (std.mem.eql(u8, method, "subscribe")) {
-            const event_str = extractString(line, "\"event\":\"") orelse return protocol.fmtError(resp_buf, id, "missing event");
-            const eid_raw = extractInt(line, "\"eid\":");
-            const eid_filter: ?usize = if (std.mem.indexOf(u8, line, "\"eid\":") != null) @intCast(@max(0, eid_raw)) else null;
+            const event_str = protocol.getStr(params, "event") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing event");
+            const eid_filter: ?usize = if (protocol.getInt(params, "eid")) |e| @intCast(@max(0, e)) else null;
             return self.handleSubscribe(resp_buf, id, conn_fd, event_str, eid_filter);
         } else if (std.mem.eql(u8, method, "unsubscribe")) {
-            const event_str = extractString(line, "\"event\":\"") orelse return protocol.fmtError(resp_buf, id, "missing event");
+            const event_str = protocol.getStr(params, "event") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing event");
             return self.handleUnsubscribe(resp_buf, id, conn_fd, event_str);
+        } else if (std.mem.eql(u8, method, "screenshot")) {
+            // screenshot は大きなレスポンスを返すため、直接 fd に書き込む
+            self.handleScreenshotDirect(conn_fd, id) catch {};
+            return ""; // 空文字列を返して writeLine をスキップ
         } else {
             // カスタムメソッドを検索（mutex なしで呼び出す — ハンドラ側で必要に応じてロック）
             if (self.custom_methods.get(method)) |handler| {
-                return handler.func(handler.ctx, line, resp_buf) catch |e| {
-                    return protocol.fmtError(resp_buf, id, @errorName(e));
+                // ハンドラは result の中身を返す。JSON-RPC 2.0 でラップする。
+                var custom_buf: [4096]u8 = undefined;
+                const result_body = handler.func(handler.ctx, line, &custom_buf) catch |e| {
+                    return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INTERNAL_ERROR, @errorName(e));
                 };
+                return protocol.fmtResult(resp_buf, id, result_body);
             }
-            return protocol.fmtError(resp_buf, id, "unknown method");
+            return protocol.fmtError(resp_buf, id, protocol.ErrorCode.METHOD_NOT_FOUND, "unknown method");
         }
     }
 
@@ -404,7 +412,10 @@ pub const Inspector = struct {
         for (self.elements.items) |elem| {
             if (elem.active) count += 1;
         }
-        return std.fmt.bufPrint(buf, "{{\"id\":{d},\"ready\":{},\"element_count\":{d}}}", .{ id, is_ready, count });
+        const pid = std.c.getpid();
+        var result_buf: [256]u8 = undefined;
+        const result_body = try std.fmt.bufPrint(&result_buf, "{{\"ready\":{},\"element_count\":{d},\"pid\":{d}}}", .{ is_ready, count, pid });
+        return protocol.fmtResult(buf, id, result_body);
     }
 
     fn handleList(self: *Inspector, buf: []u8, id: i64) ![]const u8 {
@@ -412,7 +423,9 @@ pub const Inspector = struct {
         defer self.mutex.unlock();
 
         var offset: usize = 0;
-        offset += (std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"elements\":[", .{id}) catch return error.MessageTooLong).len;
+        offset += (std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","result":{{"elements":[
+        , .{}) catch return error.MessageTooLong).len;
 
         var first = true;
         for (self.elements.items, 0..) |elem, eid| {
@@ -425,7 +438,7 @@ pub const Inspector = struct {
             first = false;
         }
 
-        offset += (std.fmt.bufPrint(buf[offset..], "]}}", .{}) catch return error.MessageTooLong).len;
+        offset += (std.fmt.bufPrint(buf[offset..], "]}},\"id\":{d}}}", .{id}) catch return error.MessageTooLong).len;
         return buf[0..offset];
     }
 
@@ -443,18 +456,21 @@ pub const Inspector = struct {
             if (name) |n| {
                 if (!std.mem.eql(u8, elem.name, n)) continue;
             }
-            // カスタムプロパティ付きレスポンス
+            // result に ElementInfo を含める
             var offset: usize = 0;
-            offset += (std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},", .{id}) catch return error.MessageTooLong).len;
-            // fmtElementJson は先頭の '{' を含むので、id 部分を手前に書いてからマージ
+            offset += (std.fmt.bufPrint(buf[offset..],
+                \\{{"jsonrpc":"2.0","result":
+            , .{}) catch return error.MessageTooLong).len;
+
             var elem_buf: [4096]u8 = undefined;
             const elem_len = try fmtElementJson(&elem_buf, eid, elem);
-            // elem_buf[0] は '{' なので skip して中身だけコピー
-            @memcpy(buf[offset..][0 .. elem_len - 1], elem_buf[1..elem_len]);
-            offset += elem_len - 1;
+            @memcpy(buf[offset..][0..elem_len], elem_buf[0..elem_len]);
+            offset += elem_len;
+
+            offset += (std.fmt.bufPrint(buf[offset..], ",\"id\":{d}}}", .{id}) catch return error.MessageTooLong).len;
             return buf[0..offset];
         }
-        return protocol.fmtError(buf, id, "not found");
+        return protocol.fmtError(buf, id, protocol.ErrorCode.NOT_FOUND, "not found");
     }
 
     fn handleFindAll(self: *Inspector, buf: []u8, id: i64, role_str: ?[]const u8, name: ?[]const u8) ![]const u8 {
@@ -464,7 +480,9 @@ pub const Inspector = struct {
         const role = if (role_str) |r| protocol.Role.fromString(r) else null;
 
         var offset: usize = 0;
-        offset += (std.fmt.bufPrint(buf[offset..], "{{\"id\":{d},\"elements\":[", .{id}) catch return error.MessageTooLong).len;
+        offset += (std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","result":{{"elements":[
+        , .{}) catch return error.MessageTooLong).len;
 
         var first = true;
         for (self.elements.items, 0..) |elem, eid| {
@@ -483,7 +501,7 @@ pub const Inspector = struct {
             first = false;
         }
 
-        offset += (std.fmt.bufPrint(buf[offset..], "]}}", .{}) catch return error.MessageTooLong).len;
+        offset += (std.fmt.bufPrint(buf[offset..], "]}},\"id\":{d}}}", .{id}) catch return error.MessageTooLong).len;
         return buf[0..offset];
     }
 
@@ -492,14 +510,14 @@ pub const Inspector = struct {
         defer self.mutex.unlock();
 
         if (eid >= self.elements.items.len or !self.elements.items[eid].active) {
-            return protocol.fmtError(buf, id, "invalid eid");
+            return protocol.fmtError(buf, id, protocol.ErrorCode.INVALID_EID, "invalid eid");
         }
 
         // 要素の中心座標を返す (クライアントが CGEvent を送信する)
         const b = self.elements.items[eid].bounds;
-        return std.fmt.bufPrint(buf,
-            \\{{"id":{d},"ok":true,"x":{d:.1},"y":{d:.1}}}
-        , .{ id, b.centerX(), b.centerY() });
+        var result_buf: [128]u8 = undefined;
+        const result_body = try std.fmt.bufPrint(&result_buf, "{{\"x\":{d:.1},\"y\":{d:.1}}}", .{ b.centerX(), b.centerY() });
+        return protocol.fmtResult(buf, id, result_body);
     }
 
     fn handleGetText(self: *Inspector, buf: []u8, id: i64, eid: usize) ![]const u8 {
@@ -507,10 +525,12 @@ pub const Inspector = struct {
         defer self.mutex.unlock();
 
         if (eid >= self.elements.items.len or !self.elements.items[eid].active) {
-            return protocol.fmtError(buf, id, "invalid eid");
+            return protocol.fmtError(buf, id, protocol.ErrorCode.INVALID_EID, "invalid eid");
         }
 
-        return protocol.fmtText(buf, id, self.elements.items[eid].text);
+        var result_buf: [4096]u8 = undefined;
+        const result_body = try std.fmt.bufPrint(&result_buf, "{{\"text\":\"{s}\"}}", .{self.elements.items[eid].text});
+        return protocol.fmtResult(buf, id, result_body);
     }
 
     fn handleFill(self: *Inspector, buf: []u8, id: i64, eid: usize, value: []const u8) ![]const u8 {
@@ -518,7 +538,7 @@ pub const Inspector = struct {
         defer self.mutex.unlock();
 
         if (eid >= self.elements.items.len or !self.elements.items[eid].active) {
-            return protocol.fmtError(buf, id, "invalid eid");
+            return protocol.fmtError(buf, id, protocol.ErrorCode.INVALID_EID, "invalid eid");
         }
 
         const elem = &self.elements.items[eid];
@@ -526,7 +546,7 @@ pub const Inspector = struct {
         elem.text = self.allocator.dupe(u8, value) catch "";
         self.notifyEvent(.text_changed, eid);
 
-        return protocol.fmtOk(buf, id);
+        return protocol.fmtEmptyResult(buf, id);
     }
 
     fn handleTypeText(self: *Inspector, buf: []u8, id: i64, text: []const u8, eid_opt: ?usize) ![]const u8 {
@@ -537,12 +557,12 @@ pub const Inspector = struct {
 
         if (eid_opt) |eid| {
             if (eid >= self.elements.items.len or !self.elements.items[eid].active) {
-                return protocol.fmtError(buf, id, "invalid eid");
+                return protocol.fmtError(buf, id, protocol.ErrorCode.INVALID_EID, "invalid eid");
             }
             self.appendElemText(&self.elements.items[eid], text) catch
-                return protocol.fmtError(buf, id, "alloc failed");
+                return protocol.fmtError(buf, id, protocol.ErrorCode.INTERNAL_ERROR, "alloc failed");
             self.notifyEvent(.text_changed, eid);
-            return protocol.fmtOk(buf, id);
+            return protocol.fmtEmptyResult(buf, id);
         }
 
         // eid 省略時: 最初の text_field にフォールバック
@@ -550,13 +570,13 @@ pub const Inspector = struct {
             if (!elem.active) continue;
             if (elem.role == .text_field) {
                 self.appendElemText(elem, text) catch
-                    return protocol.fmtError(buf, id, "alloc failed");
+                    return protocol.fmtError(buf, id, protocol.ErrorCode.INTERNAL_ERROR, "alloc failed");
                 self.notifyEvent(.text_changed, eid);
-                return protocol.fmtOk(buf, id);
+                return protocol.fmtEmptyResult(buf, id);
             }
         }
 
-        return protocol.fmtError(buf, id, "no text_field element");
+        return protocol.fmtError(buf, id, protocol.ErrorCode.NO_TEXT_FIELD, "no text_field element");
     }
 
     /// 要素のテキスト末尾に追記する。mutex は呼び出し側で保持済みの前提。
@@ -570,26 +590,52 @@ pub const Inspector = struct {
     }
 
     /// screenshot を直接 fd に書き込む (大きなレスポンス対応)。
-    fn handleScreenshotDirect(self: *Inspector, fd: std.posix.socket_t, line: []const u8) !void {
-        const id = extractInt(line, "\"id\":");
-
+    fn handleScreenshotDirect(self: *Inspector, fd: std.posix.socket_t, id: i64) !void {
         // screencapture で一時ファイルにキャプチャ
-        const tmp_path = "/tmp/playheavy_screenshot.png";
+        var tmp_path_buf: [128]u8 = undefined;
+        const tmp_path = std.fmt.bufPrint(
+            &tmp_path_buf,
+            "/tmp/playheavy_screenshot_{d}_{x}.png",
+            .{ std.c.getpid(), std.crypto.random.int(u64) },
+        ) catch {
+            var err_buf: [256]u8 = undefined;
+            const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
+            protocol.writeLine(fd, err_msg) catch {};
+            return;
+        };
+        defer std.fs.deleteFileAbsolute(tmp_path) catch {};
+
         var child = std.process.Child.init(
             &.{ "/usr/sbin/screencapture", "-x", tmp_path },
             self.allocator,
         );
-        _ = child.spawnAndWait() catch {
+        const term = child.spawnAndWait() catch {
             var err_buf: [256]u8 = undefined;
-            const err_msg = protocol.fmtError(&err_buf, id, "screencapture failed") catch return;
+            const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
             protocol.writeLine(fd, err_msg) catch {};
             return;
         };
+        switch (term) {
+            .Exited => |code| {
+                if (code != 0) {
+                    var err_buf: [256]u8 = undefined;
+                    const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
+                    protocol.writeLine(fd, err_msg) catch {};
+                    return;
+                }
+            },
+            else => {
+                var err_buf: [256]u8 = undefined;
+                const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
+                protocol.writeLine(fd, err_msg) catch {};
+                return;
+            },
+        }
 
         // PNG ファイルを読み込み
         const file = std.fs.openFileAbsolute(tmp_path, .{}) catch {
             var err_buf: [256]u8 = undefined;
-            const err_msg = protocol.fmtError(&err_buf, id, "cannot read screenshot") catch return;
+            const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_READ_FAILED, "cannot read screenshot") catch return;
             protocol.writeLine(fd, err_msg) catch {};
             return;
         };
@@ -597,32 +643,37 @@ pub const Inspector = struct {
 
         const png_data = file.readToEndAlloc(self.allocator, 10 * 1024 * 1024) catch {
             var err_buf: [256]u8 = undefined;
-            const err_msg = protocol.fmtError(&err_buf, id, "screenshot too large") catch return;
+            const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_TOO_LARGE, "screenshot too large") catch return;
             protocol.writeLine(fd, err_msg) catch {};
             return;
         };
         defer self.allocator.free(png_data);
 
-        // Base64 エンコード
+        // Base64 エンコード → JSON-RPC 2.0 レスポンス
         const b64_len = std.base64.standard.Encoder.calcSize(png_data.len);
-        const header = std.fmt.allocPrint(self.allocator, "{{\"id\":{d},\"image\":\"", .{id}) catch return;
+        // {"jsonrpc":"2.0","result":{"image":"...BASE64..."},"id":N}
+        const header = std.fmt.allocPrint(self.allocator,
+            \\{{"jsonrpc":"2.0","result":{{"image":"
+        , .{}) catch return;
         defer self.allocator.free(header);
 
-        const total_len = header.len + b64_len + 2; // +"} の closing
+        const footer = std.fmt.allocPrint(self.allocator, "\"}},\"id\":{d}}}", .{id}) catch return;
+        defer self.allocator.free(footer);
+
+        const total_len = header.len + b64_len + footer.len;
         const response = self.allocator.alloc(u8, total_len) catch return;
         defer self.allocator.free(response);
 
         @memcpy(response[0..header.len], header);
         _ = std.base64.standard.Encoder.encode(response[header.len..][0..b64_len], png_data);
-        response[header.len + b64_len] = '"';
-        response[header.len + b64_len + 1] = '}';
+        @memcpy(response[header.len + b64_len ..][0..footer.len], footer);
 
         protocol.writeLine(fd, response) catch {};
     }
 
     fn handleSubscribe(self: *Inspector, buf: []u8, id: i64, fd: std.posix.socket_t, event_str: []const u8, eid_filter: ?usize) ![]const u8 {
         const event = EventKind.fromString(event_str) orelse
-            return protocol.fmtError(buf, id, "unknown event");
+            return protocol.fmtError(buf, id, protocol.ErrorCode.UNKNOWN_EVENT, "unknown event");
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -630,7 +681,7 @@ pub const Inspector = struct {
         // 重複チェック
         for (self.subscriptions.items) |sub| {
             if (sub.fd == fd and sub.event == event and sub.eid_filter == eid_filter) {
-                return protocol.fmtOk(buf, id);
+                return protocol.fmtEmptyResult(buf, id);
             }
         }
 
@@ -638,14 +689,14 @@ pub const Inspector = struct {
             .fd = fd,
             .event = event,
             .eid_filter = eid_filter,
-        }) catch return protocol.fmtError(buf, id, "subscribe failed");
+        }) catch return protocol.fmtError(buf, id, protocol.ErrorCode.INTERNAL_ERROR, "subscribe failed");
 
-        return protocol.fmtOk(buf, id);
+        return protocol.fmtEmptyResult(buf, id);
     }
 
     fn handleUnsubscribe(self: *Inspector, buf: []u8, id: i64, fd: std.posix.socket_t, event_str: []const u8) ![]const u8 {
         const event = EventKind.fromString(event_str) orelse
-            return protocol.fmtError(buf, id, "unknown event");
+            return protocol.fmtError(buf, id, protocol.ErrorCode.UNKNOWN_EVENT, "unknown event");
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -660,7 +711,7 @@ pub const Inspector = struct {
             }
         }
 
-        return protocol.fmtOk(buf, id);
+        return protocol.fmtEmptyResult(buf, id);
     }
 
     /// 接続切断時にサブスクリプションをクリーンアップする。
@@ -708,13 +759,13 @@ pub const Inspector = struct {
         return false;
     }
 
-    /// イベント JSON をバッファに書き込む。
+    /// イベント JSON を JSON-RPC 2.0 Notification 形式でバッファに書き込む。
     fn fmtEventJson(self: *Inspector, evt_buf: []u8, event: EventKind, eid: usize, prop_key: ?[]const u8, prop_value: ?[]const u8) ?[]const u8 {
         const elem = if (eid < self.elements.items.len) self.elements.items[eid] else return null;
 
         var offset: usize = 0;
         offset += (std.fmt.bufPrint(evt_buf[offset..],
-            \\{{"event":"{s}","eid":{d},"role":"{s}","name":"{s}","text":"{s}"
+            \\{{"jsonrpc":"2.0","method":"event.{s}","params":{{"eid":{d},"role":"{s}","name":"{s}","text":"{s}"
         , .{ event.toString(), eid, elem.role.toString(), elem.name, elem.text }) catch return null).len;
 
         // カスタムプロパティを含める
@@ -733,6 +784,9 @@ pub const Inspector = struct {
             }
         }
 
+        // params オブジェクトとトップレベルオブジェクトを閉じる
+        evt_buf[offset] = '}';
+        offset += 1;
         evt_buf[offset] = '}';
         offset += 1;
         return evt_buf[0..offset];
@@ -756,41 +810,159 @@ pub const Inspector = struct {
 };
 
 // ================================================================
-// 簡易 JSON フィールド抽出 (std.json 非依存)
-// ================================================================
-
-fn extractString(json: []const u8, key: []const u8) ?[]const u8 {
-    const start_idx = std.mem.indexOf(u8, json, key) orelse return null;
-    const val_start = start_idx + key.len;
-    if (val_start >= json.len) return null;
-    const val_end = std.mem.indexOfScalarPos(u8, json, val_start, '"') orelse return null;
-    return json[val_start..val_end];
-}
-
-fn extractInt(json: []const u8, key: []const u8) i64 {
-    const start_idx = std.mem.indexOf(u8, json, key) orelse return 0;
-    const val_start = start_idx + key.len;
-    if (val_start >= json.len) return 0;
-
-    // 数字の終わりを探す
-    var end = val_start;
-    while (end < json.len and (json[end] >= '0' and json[end] <= '9' or json[end] == '-')) : (end += 1) {}
-    if (end == val_start) return 0;
-    return std.fmt.parseInt(i64, json[val_start..end], 10) catch 0;
-}
-
-// ================================================================
 // テスト
 // ================================================================
 
-test "extractString" {
-    try std.testing.expectEqualStrings("ping", extractString("{\"method\":\"ping\"}", "\"method\":\"").?);
-    try std.testing.expectEqualStrings("Start", extractString("{\"name\":\"Start\"}", "\"name\":\"").?);
-    try std.testing.expect(extractString("{\"foo\":1}", "\"method\":\"") == null);
+test "updateProperty: 既存キーの値更新で旧値が正しく解放される" {
+    const allocator = std.testing.allocator;
+    const inspector = try Inspector.init(allocator, .{ .port = 0 });
+    defer inspector.deinit();
+
+    const eid = try inspector.register(.{
+        .name = "test_elem",
+        .properties = &.{.{ .key = "color", .value = "red" }},
+    });
+
+    // 値を更新
+    try inspector.updateProperty(eid, "color", "blue");
+
+    // 更新後の値を確認
+    inspector.mutex.lock();
+    defer inspector.mutex.unlock();
+    const elem = inspector.elements.items[eid];
+    for (elem.properties) |prop| {
+        if (std.mem.eql(u8, prop.key, "color")) {
+            try std.testing.expectEqualStrings("blue", prop.value);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult; // "color" キーが見つからない
 }
 
-test "extractInt" {
-    try std.testing.expectEqual(@as(i64, 42), extractInt("{\"id\":42}", "\"id\":"));
-    try std.testing.expectEqual(@as(i64, 0), extractInt("{\"id\":0}", "\"id\":"));
-    try std.testing.expectEqual(@as(i64, 0), extractInt("{\"foo\":1}", "\"id\":"));
+test "updateProperty: 新規キーの追加" {
+    const allocator = std.testing.allocator;
+    const inspector = try Inspector.init(allocator, .{ .port = 0 });
+    defer inspector.deinit();
+
+    const eid = try inspector.register(.{
+        .name = "test_elem",
+    });
+
+    // 新規プロパティ追加
+    try inspector.updateProperty(eid, "status", "active");
+
+    inspector.mutex.lock();
+    defer inspector.mutex.unlock();
+    const elem = inspector.elements.items[eid];
+    try std.testing.expectEqual(@as(usize, 1), elem.properties.len);
+    try std.testing.expectEqualStrings("status", elem.properties[0].key);
+    try std.testing.expectEqualStrings("active", elem.properties[0].value);
+}
+
+test "updateProperty: 複数回更新してもメモリリークしない" {
+    const allocator = std.testing.allocator;
+    const inspector = try Inspector.init(allocator, .{ .port = 0 });
+    defer inspector.deinit();
+
+    const eid = try inspector.register(.{
+        .name = "test_elem",
+        .properties = &.{.{ .key = "score", .value = "0" }},
+    });
+
+    // 同じキーを複数回更新 — リークがあれば testing.allocator が検出する
+    try inspector.updateProperty(eid, "score", "10");
+    try inspector.updateProperty(eid, "score", "20");
+    try inspector.updateProperty(eid, "score", "30");
+
+    inspector.mutex.lock();
+    defer inspector.mutex.unlock();
+    const elem = inspector.elements.items[eid];
+    for (elem.properties) |prop| {
+        if (std.mem.eql(u8, prop.key, "score")) {
+            try std.testing.expectEqualStrings("30", prop.value);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "updateProperty: 空文字列から非空文字列への更新" {
+    const allocator = std.testing.allocator;
+    const inspector = try Inspector.init(allocator, .{ .port = 0 });
+    defer inspector.deinit();
+
+    const eid = try inspector.register(.{
+        .name = "test_elem",
+        .properties = &.{.{ .key = "tag", .value = "" }},
+    });
+
+    try inspector.updateProperty(eid, "tag", "important");
+
+    inspector.mutex.lock();
+    defer inspector.mutex.unlock();
+    const elem = inspector.elements.items[eid];
+    for (elem.properties) |prop| {
+        if (std.mem.eql(u8, prop.key, "tag")) {
+            try std.testing.expectEqualStrings("important", prop.value);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "updateProperty: dupe 失敗時に旧値がダングリングしない (パターン検証)" {
+    // updateProperty の既存キー更新パスと同じメモリ操作パターンを再現する。
+    //
+    // 安全なパターン (現在のコード):
+    //   new = try alloc(value);  // 失敗しても old は有効
+    //   prop.value = new;
+    //   free(old);
+    //
+    // 危険なパターン (旧コード — Segfault する):
+    //   free(old);               // old を先に解放
+    //   prop.value = try alloc(value);  // 失敗 → prop.value はダングリング
+    //   → deinit で double-free → Segmentation fault (実証済み)
+
+    const base = std.testing.allocator;
+    // alloc #0 = dupe("old") 成功, alloc #1 = dupe("new") を失敗させる
+    var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = 1 });
+    const allocator = failing.allocator();
+
+    const old_value = allocator.dupe(u8, "old") catch unreachable;
+
+    // 安全なパターン: 先に dupe、成功したら旧値を free
+    const result = allocator.dupe(u8, "new");
+    if (result) |new_value| {
+        allocator.free(old_value);
+        allocator.free(new_value);
+        unreachable;
+    } else |_| {
+        // dupe 失敗。old_value はまだ有効 → 安全に free できる
+        try std.testing.expectEqualStrings("old", old_value);
+        allocator.free(old_value);
+    }
+}
+
+test "updateProperty: 非空文字列から空文字列への更新" {
+    const allocator = std.testing.allocator;
+    const inspector = try Inspector.init(allocator, .{ .port = 0 });
+    defer inspector.deinit();
+
+    const eid = try inspector.register(.{
+        .name = "test_elem",
+        .properties = &.{.{ .key = "tag", .value = "important" }},
+    });
+
+    try inspector.updateProperty(eid, "tag", "");
+
+    inspector.mutex.lock();
+    defer inspector.mutex.unlock();
+    const elem = inspector.elements.items[eid];
+    for (elem.properties) |prop| {
+        if (std.mem.eql(u8, prop.key, "tag")) {
+            try std.testing.expectEqualStrings("", prop.value);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
 }
