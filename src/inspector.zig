@@ -18,7 +18,7 @@
 //
 //   // ゲームループ内で動的更新
 //   inspector.updateBounds(eid, new_bounds);
-//   inspector.updateText(eid, "Score: 100");
+//   try inspector.updateText(eid, "Score: 100");
 //   try inspector.updateProperty(eid, "status", "running");
 //
 //   // カスタムメソッド登録
@@ -89,11 +89,13 @@ pub const Inspector = struct {
     custom_methods: std.StringHashMapUnmanaged(MethodHandler),
     subscriptions: std.ArrayList(Subscription),
     mutex: std.Thread.Mutex,
+    write_mutex: std.Thread.Mutex,
     thread: ?std.Thread,
     running: std.atomic.Value(bool),
     ready: std.atomic.Value(bool),
     port: u16,
     server_fd: ?std.posix.socket_t,
+    client_fd: ?std.posix.socket_t,
 
     /// Inspector をヒープに確保して初期化する。ポインタが安定するためスレッドに渡せる。
     pub fn init(allocator: std.mem.Allocator, options: Options) !*Inspector {
@@ -106,11 +108,13 @@ pub const Inspector = struct {
             .custom_methods = .empty,
             .subscriptions = .empty,
             .mutex = .{},
+            .write_mutex = .{},
             .thread = null,
             .running = std.atomic.Value(bool).init(true),
             .ready = std.atomic.Value(bool).init(false),
             .port = options.port,
             .server_fd = null,
+            .client_fd = null,
         };
 
         self.thread = try std.Thread.spawn(.{}, serverThread, .{self});
@@ -124,6 +128,15 @@ pub const Inspector = struct {
         if (self.server_fd) |fd| {
             std.posix.close(fd);
             self.server_fd = null;
+        }
+
+        // クライアント接続を shutdown して readLine をアンブロック
+        {
+            self.write_mutex.lock();
+            defer self.write_mutex.unlock();
+            if (self.client_fd) |cfd| {
+                std.posix.shutdown(cfd, .both) catch {};
+            }
         }
 
         if (self.thread) |t| t.join();
@@ -203,14 +216,15 @@ pub const Inspector = struct {
     }
 
     /// 要素のテキストを更新する。
-    pub fn updateText(self: *Inspector, eid: usize, text: []const u8) void {
+    pub fn updateText(self: *Inspector, eid: usize, text: []const u8) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (eid >= self.elements.items.len) return;
 
         const elem = &self.elements.items[eid];
+        const new_text = try self.allocator.dupe(u8, text);
         if (elem.text.len > 0) self.allocator.free(elem.text);
-        elem.text = self.allocator.dupe(u8, text) catch "";
+        elem.text = new_text;
         self.notifyEvent(.text_changed, eid);
     }
 
@@ -276,7 +290,9 @@ pub const Inspector = struct {
     // ================================================================
 
     fn serverThread(self: *Inspector) void {
-        self.runServer() catch {};
+        self.runServer() catch |err| {
+            std.log.err("Inspector server failed: {s}", .{@errorName(err)});
+        };
     }
 
     fn runServer(self: *Inspector) !void {
@@ -306,20 +322,39 @@ pub const Inspector = struct {
     }
 
     fn handleConnection(self: *Inspector, fd: std.posix.socket_t) void {
+        // client_fd を記録 (deinit で shutdown するため)
+        {
+            self.write_mutex.lock();
+            defer self.write_mutex.unlock();
+            self.client_fd = fd;
+        }
+        defer {
+            self.write_mutex.lock();
+            defer self.write_mutex.unlock();
+            self.client_fd = null;
+        }
         defer self.removeSubscriptionsForFd(fd);
 
+        var reader = protocol.LineReader.init(fd);
         while (self.running.load(.acquire)) {
             var read_buf: [4096]u8 = undefined;
-            const line = protocol.readLine(fd, &read_buf) catch return;
+            const line = reader.readLine(&read_buf) catch return;
 
             var resp_buf: [8192]u8 = undefined;
             const response = self.processRequest(fd, line, &resp_buf) catch continue;
 
-            // screenshot は大きなレスポンスを直接 fd に書き込み済みなので null が返る
+            // screenshot は大きなレスポンスを直接 fd に書き込み済みなので空文字列が返る
             if (response.len > 0) {
-                protocol.writeLine(fd, response) catch return;
+                self.safeWriteLine(fd, response) catch return;
             }
         }
+    }
+
+    /// write_mutex で排他制御して writeLine を実行する。
+    fn safeWriteLine(self: *Inspector, fd: std.posix.socket_t, data: []const u8) !void {
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        return protocol.writeLine(fd, data);
     }
 
     fn processRequest(self: *Inspector, conn_fd: std.posix.socket_t, line: []const u8, resp_buf: []u8) ![]const u8 {
@@ -327,13 +362,33 @@ pub const Inspector = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
 
-        const req = protocol.parseRequest(arena.allocator(), line) catch
-            return protocol.fmtError(resp_buf, 0, protocol.ErrorCode.PARSE_ERROR, "Parse error");
+        const req = protocol.parseRequest(arena.allocator(), line) catch |err| {
+            return switch (err) {
+                error.InvalidMessage => protocol.fmtError(resp_buf, null, protocol.ErrorCode.INVALID_REQUEST, "Invalid Request"),
+                else => protocol.fmtError(resp_buf, null, protocol.ErrorCode.PARSE_ERROR, "Parse error"),
+            };
+        };
 
         const id = req.id;
         const method = req.method;
         const params = req.params;
 
+        const response = self.dispatchMethod(conn_fd, id, method, params, line, resp_buf) catch |err| {
+            if (err == error.MessageTooLong) {
+                // バッファ超過時はレスポンスバッファを再利用してエラーレスポンスを返す
+                return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INTERNAL_ERROR, "response too large") catch return err;
+            }
+            return err;
+        };
+
+        // Notification (id なし) はメソッドを実行するが応答しない
+        if (id == null) return "";
+
+        return response;
+    }
+
+    /// メソッドディスパッチ。対応するハンドラを呼び出してレスポンスを返す。
+    fn dispatchMethod(self: *Inspector, conn_fd: std.posix.socket_t, id: ?i64, method: []const u8, params: ?std.json.ObjectMap, line: []const u8, resp_buf: []u8) ![]const u8 {
         if (std.mem.eql(u8, method, "ping")) {
             return protocol.fmtResult(resp_buf, id,
                 \\{"ok":true}
@@ -347,29 +402,41 @@ pub const Inspector = struct {
         } else if (std.mem.eql(u8, method, "find_all")) {
             return self.handleFindAll(resp_buf, id, protocol.getStr(params, "role"), protocol.getStr(params, "name"));
         } else if (std.mem.eql(u8, method, "click")) {
-            const eid: usize = @intCast(@max(0, protocol.getInt(params, "eid") orelse 0));
-            return self.handleClick(resp_buf, id, eid);
+            const eid_val = protocol.getInt(params, "eid") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing eid");
+            if (eid_val < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+            return self.handleClick(resp_buf, id, @intCast(eid_val));
         } else if (std.mem.eql(u8, method, "get_text")) {
-            const eid: usize = @intCast(@max(0, protocol.getInt(params, "eid") orelse 0));
-            return self.handleGetText(resp_buf, id, eid);
+            const eid_val = protocol.getInt(params, "eid") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing eid");
+            if (eid_val < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+            return self.handleGetText(resp_buf, id, @intCast(eid_val));
         } else if (std.mem.eql(u8, method, "fill")) {
-            const eid: usize = @intCast(@max(0, protocol.getInt(params, "eid") orelse 0));
+            const eid_val = protocol.getInt(params, "eid") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing eid");
+            if (eid_val < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
             const value = protocol.getStr(params, "value") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing value");
-            return self.handleFill(resp_buf, id, eid, value);
+            return self.handleFill(resp_buf, id, @intCast(eid_val), value);
         } else if (std.mem.eql(u8, method, "type_text")) {
             const text = protocol.getStr(params, "text") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing text");
-            const eid_opt: ?usize = if (protocol.getInt(params, "eid")) |e| @intCast(@max(0, e)) else null;
+            const eid_opt: ?usize = if (protocol.getInt(params, "eid")) |e| blk: {
+                if (e < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+                break :blk @intCast(e);
+            } else null;
             return self.handleTypeText(resp_buf, id, text, eid_opt);
         } else if (std.mem.eql(u8, method, "subscribe")) {
             const event_str = protocol.getStr(params, "event") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing event");
-            const eid_filter: ?usize = if (protocol.getInt(params, "eid")) |e| @intCast(@max(0, e)) else null;
+            const eid_filter: ?usize = if (protocol.getInt(params, "eid")) |e| blk: {
+                if (e < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+                break :blk @intCast(e);
+            } else null;
             return self.handleSubscribe(resp_buf, id, conn_fd, event_str, eid_filter);
         } else if (std.mem.eql(u8, method, "unsubscribe")) {
             const event_str = protocol.getStr(params, "event") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing event");
             return self.handleUnsubscribe(resp_buf, id, conn_fd, event_str);
         } else if (std.mem.eql(u8, method, "screenshot")) {
             // screenshot は大きなレスポンスを返すため、直接 fd に書き込む
-            self.handleScreenshotDirect(conn_fd, id) catch {};
+            // notification の場合はスキップ (直書きなので processRequest の notification チェックが効かない)
+            if (id != null) {
+                self.handleScreenshotDirect(conn_fd, id) catch {};
+            }
             return ""; // 空文字列を返して writeLine をスキップ
         } else {
             // カスタムメソッドを検索（mutex なしで呼び出す — ハンドラ側で必要に応じてロック）
@@ -386,17 +453,28 @@ pub const Inspector = struct {
     }
 
     /// 要素の JSON を buf に書き込む。返り値は書き込んだバイト数。
+    /// 文字列フィールドは JSON エスケープされる。
     fn fmtElementJson(buf: []u8, eid: usize, elem: RegisteredElement) !usize {
+        // name と text をエスケープ (worst case: 全文字が6バイトに展開)
+        var name_esc_buf: [4096]u8 = undefined;
+        const name_esc = protocol.jsonEscapeString(&name_esc_buf, elem.name) catch return error.MessageTooLong;
+        var text_esc_buf: [4096]u8 = undefined;
+        const text_esc = protocol.jsonEscapeString(&text_esc_buf, elem.text) catch return error.MessageTooLong;
+
         var offset: usize = 0;
         offset += (std.fmt.bufPrint(buf[offset..],
             \\{{"eid":{d},"role":"{s}","name":"{s}","x":{d:.1},"y":{d:.1},"w":{d:.1},"h":{d:.1},"text":"{s}"
-        , .{ eid, elem.role.toString(), elem.name, elem.bounds.x, elem.bounds.y, elem.bounds.width, elem.bounds.height, elem.text }) catch return error.MessageTooLong).len;
+        , .{ eid, elem.role.toString(), name_esc, elem.bounds.x, elem.bounds.y, elem.bounds.width, elem.bounds.height, text_esc }) catch return error.MessageTooLong).len;
 
-        // カスタムプロパティを追加
+        // カスタムプロパティを追加 (キーと値をエスケープ)
         for (elem.properties) |prop| {
+            var key_esc_buf: [2048]u8 = undefined;
+            const key_esc = protocol.jsonEscapeString(&key_esc_buf, prop.key) catch return error.MessageTooLong;
+            var val_esc_buf: [2048]u8 = undefined;
+            const val_esc = protocol.jsonEscapeString(&val_esc_buf, prop.value) catch return error.MessageTooLong;
             offset += (std.fmt.bufPrint(buf[offset..],
                 \\,"{s}":"{s}"
-            , .{ prop.key, prop.value }) catch return error.MessageTooLong).len;
+            , .{ key_esc, val_esc }) catch return error.MessageTooLong).len;
         }
 
         buf[offset] = '}';
@@ -404,7 +482,7 @@ pub const Inspector = struct {
         return offset;
     }
 
-    fn handleHealth(self: *Inspector, buf: []u8, id: i64) ![]const u8 {
+    fn handleHealth(self: *Inspector, buf: []u8, id: ?i64) ![]const u8 {
         const is_ready = self.ready.load(.acquire);
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -418,7 +496,7 @@ pub const Inspector = struct {
         return protocol.fmtResult(buf, id, result_body);
     }
 
-    fn handleList(self: *Inspector, buf: []u8, id: i64) ![]const u8 {
+    fn handleList(self: *Inspector, buf: []u8, id: ?i64) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -438,11 +516,13 @@ pub const Inspector = struct {
             first = false;
         }
 
-        offset += (std.fmt.bufPrint(buf[offset..], "]}},\"id\":{d}}}", .{id}) catch return error.MessageTooLong).len;
+        var id_buf: [24]u8 = undefined;
+        const id_str = protocol.fmtId(&id_buf, id) catch return error.MessageTooLong;
+        offset += (std.fmt.bufPrint(buf[offset..], "]}},\"id\":{s}}}", .{id_str}) catch return error.MessageTooLong).len;
         return buf[0..offset];
     }
 
-    fn handleFind(self: *Inspector, buf: []u8, id: i64, role_str: ?[]const u8, name: ?[]const u8) ![]const u8 {
+    fn handleFind(self: *Inspector, buf: []u8, id: ?i64, role_str: ?[]const u8, name: ?[]const u8) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -467,13 +547,15 @@ pub const Inspector = struct {
             @memcpy(buf[offset..][0..elem_len], elem_buf[0..elem_len]);
             offset += elem_len;
 
-            offset += (std.fmt.bufPrint(buf[offset..], ",\"id\":{d}}}", .{id}) catch return error.MessageTooLong).len;
+            var id_buf2: [24]u8 = undefined;
+            const id_str2 = protocol.fmtId(&id_buf2, id) catch return error.MessageTooLong;
+            offset += (std.fmt.bufPrint(buf[offset..], ",\"id\":{s}}}", .{id_str2}) catch return error.MessageTooLong).len;
             return buf[0..offset];
         }
         return protocol.fmtError(buf, id, protocol.ErrorCode.NOT_FOUND, "not found");
     }
 
-    fn handleFindAll(self: *Inspector, buf: []u8, id: i64, role_str: ?[]const u8, name: ?[]const u8) ![]const u8 {
+    fn handleFindAll(self: *Inspector, buf: []u8, id: ?i64, role_str: ?[]const u8, name: ?[]const u8) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -501,11 +583,13 @@ pub const Inspector = struct {
             first = false;
         }
 
-        offset += (std.fmt.bufPrint(buf[offset..], "]}},\"id\":{d}}}", .{id}) catch return error.MessageTooLong).len;
+        var id_buf3: [24]u8 = undefined;
+        const id_str3 = protocol.fmtId(&id_buf3, id) catch return error.MessageTooLong;
+        offset += (std.fmt.bufPrint(buf[offset..], "]}},\"id\":{s}}}", .{id_str3}) catch return error.MessageTooLong).len;
         return buf[0..offset];
     }
 
-    fn handleClick(self: *Inspector, buf: []u8, id: i64, eid: usize) ![]const u8 {
+    fn handleClick(self: *Inspector, buf: []u8, id: ?i64, eid: usize) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -520,7 +604,7 @@ pub const Inspector = struct {
         return protocol.fmtResult(buf, id, result_body);
     }
 
-    fn handleGetText(self: *Inspector, buf: []u8, id: i64, eid: usize) ![]const u8 {
+    fn handleGetText(self: *Inspector, buf: []u8, id: ?i64, eid: usize) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -528,12 +612,15 @@ pub const Inspector = struct {
             return protocol.fmtError(buf, id, protocol.ErrorCode.INVALID_EID, "invalid eid");
         }
 
+        var text_esc_buf: [2048]u8 = undefined;
+        const text_esc = protocol.jsonEscapeString(&text_esc_buf, self.elements.items[eid].text) catch
+            return protocol.fmtError(buf, id, protocol.ErrorCode.INTERNAL_ERROR, "text too long");
         var result_buf: [4096]u8 = undefined;
-        const result_body = try std.fmt.bufPrint(&result_buf, "{{\"text\":\"{s}\"}}", .{self.elements.items[eid].text});
+        const result_body = try std.fmt.bufPrint(&result_buf, "{{\"text\":\"{s}\"}}", .{text_esc});
         return protocol.fmtResult(buf, id, result_body);
     }
 
-    fn handleFill(self: *Inspector, buf: []u8, id: i64, eid: usize, value: []const u8) ![]const u8 {
+    fn handleFill(self: *Inspector, buf: []u8, id: ?i64, eid: usize, value: []const u8) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -542,14 +629,16 @@ pub const Inspector = struct {
         }
 
         const elem = &self.elements.items[eid];
+        const new_text = self.allocator.dupe(u8, value) catch
+            return protocol.fmtError(buf, id, protocol.ErrorCode.INTERNAL_ERROR, "alloc failed");
         if (elem.text.len > 0) self.allocator.free(elem.text);
-        elem.text = self.allocator.dupe(u8, value) catch "";
+        elem.text = new_text;
         self.notifyEvent(.text_changed, eid);
 
         return protocol.fmtEmptyResult(buf, id);
     }
 
-    fn handleTypeText(self: *Inspector, buf: []u8, id: i64, text: []const u8, eid_opt: ?usize) ![]const u8 {
+    fn handleTypeText(self: *Inspector, buf: []u8, id: ?i64, text: []const u8, eid_opt: ?usize) ![]const u8 {
         // type_text はテキスト追記として扱う。
         // eid が指定されていればその要素に、省略時は最初の text_field に追記する。
         self.mutex.lock();
@@ -590,7 +679,7 @@ pub const Inspector = struct {
     }
 
     /// screenshot を直接 fd に書き込む (大きなレスポンス対応)。
-    fn handleScreenshotDirect(self: *Inspector, fd: std.posix.socket_t, id: i64) !void {
+    fn handleScreenshotDirect(self: *Inspector, fd: std.posix.socket_t, id: ?i64) !void {
         // screencapture で一時ファイルにキャプチャ
         var tmp_path_buf: [128]u8 = undefined;
         const tmp_path = std.fmt.bufPrint(
@@ -600,7 +689,7 @@ pub const Inspector = struct {
         ) catch {
             var err_buf: [256]u8 = undefined;
             const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
-            protocol.writeLine(fd, err_msg) catch {};
+            self.safeWriteLine(fd, err_msg) catch {};
             return;
         };
         defer std.fs.deleteFileAbsolute(tmp_path) catch {};
@@ -612,7 +701,7 @@ pub const Inspector = struct {
         const term = child.spawnAndWait() catch {
             var err_buf: [256]u8 = undefined;
             const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
-            protocol.writeLine(fd, err_msg) catch {};
+            self.safeWriteLine(fd, err_msg) catch {};
             return;
         };
         switch (term) {
@@ -620,14 +709,14 @@ pub const Inspector = struct {
                 if (code != 0) {
                     var err_buf: [256]u8 = undefined;
                     const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
-                    protocol.writeLine(fd, err_msg) catch {};
+                    self.safeWriteLine(fd, err_msg) catch {};
                     return;
                 }
             },
             else => {
                 var err_buf: [256]u8 = undefined;
                 const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_FAILED, "screencapture failed") catch return;
-                protocol.writeLine(fd, err_msg) catch {};
+                self.safeWriteLine(fd, err_msg) catch {};
                 return;
             },
         }
@@ -636,7 +725,7 @@ pub const Inspector = struct {
         const file = std.fs.openFileAbsolute(tmp_path, .{}) catch {
             var err_buf: [256]u8 = undefined;
             const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_READ_FAILED, "cannot read screenshot") catch return;
-            protocol.writeLine(fd, err_msg) catch {};
+            self.safeWriteLine(fd, err_msg) catch {};
             return;
         };
         defer file.close();
@@ -644,7 +733,7 @@ pub const Inspector = struct {
         const png_data = file.readToEndAlloc(self.allocator, 10 * 1024 * 1024) catch {
             var err_buf: [256]u8 = undefined;
             const err_msg = protocol.fmtError(&err_buf, id, protocol.ErrorCode.SCREENSHOT_TOO_LARGE, "screenshot too large") catch return;
-            protocol.writeLine(fd, err_msg) catch {};
+            self.safeWriteLine(fd, err_msg) catch {};
             return;
         };
         defer self.allocator.free(png_data);
@@ -657,7 +746,9 @@ pub const Inspector = struct {
         , .{}) catch return;
         defer self.allocator.free(header);
 
-        const footer = std.fmt.allocPrint(self.allocator, "\"}},\"id\":{d}}}", .{id}) catch return;
+        var ss_id_buf: [24]u8 = undefined;
+        const ss_id_str = protocol.fmtId(&ss_id_buf, id) catch return;
+        const footer = std.fmt.allocPrint(self.allocator, "\"}},\"id\":{s}}}", .{ss_id_str}) catch return;
         defer self.allocator.free(footer);
 
         const total_len = header.len + b64_len + footer.len;
@@ -668,10 +759,10 @@ pub const Inspector = struct {
         _ = std.base64.standard.Encoder.encode(response[header.len..][0..b64_len], png_data);
         @memcpy(response[header.len + b64_len ..][0..footer.len], footer);
 
-        protocol.writeLine(fd, response) catch {};
+        self.safeWriteLine(fd, response) catch {};
     }
 
-    fn handleSubscribe(self: *Inspector, buf: []u8, id: i64, fd: std.posix.socket_t, event_str: []const u8, eid_filter: ?usize) ![]const u8 {
+    fn handleSubscribe(self: *Inspector, buf: []u8, id: ?i64, fd: std.posix.socket_t, event_str: []const u8, eid_filter: ?usize) ![]const u8 {
         const event = EventKind.fromString(event_str) orelse
             return protocol.fmtError(buf, id, protocol.ErrorCode.UNKNOWN_EVENT, "unknown event");
 
@@ -694,7 +785,7 @@ pub const Inspector = struct {
         return protocol.fmtEmptyResult(buf, id);
     }
 
-    fn handleUnsubscribe(self: *Inspector, buf: []u8, id: i64, fd: std.posix.socket_t, event_str: []const u8) ![]const u8 {
+    fn handleUnsubscribe(self: *Inspector, buf: []u8, id: ?i64, fd: std.posix.socket_t, event_str: []const u8) ![]const u8 {
         const event = EventKind.fromString(event_str) orelse
             return protocol.fmtError(buf, id, protocol.ErrorCode.UNKNOWN_EVENT, "unknown event");
 
@@ -730,12 +821,36 @@ pub const Inspector = struct {
     }
 
     /// イベントを通知する (内部用)。mutex は呼び出し側で保持済みの前提。
+    /// メッセージと宛先 fd をコピーし、mutex 外で送信する。
     fn notifyEvent(self: *Inspector, event: EventKind, eid: usize) void {
         if (!self.hasSubscriber(event, eid)) return;
 
         var evt_buf: [4096]u8 = undefined;
         const msg = self.fmtEventJson(&evt_buf, event, eid, null, null) orelse return;
-        self.broadcastEvent(event, eid, msg);
+
+        // 宛先 fd とメッセージを mutex 内でコピー
+        var fds: [32]std.posix.socket_t = undefined;
+        var fd_count: usize = 0;
+        for (self.subscriptions.items) |sub| {
+            if (sub.event != event) continue;
+            if (sub.eid_filter) |filter_eid| {
+                if (filter_eid != eid) continue;
+            }
+            if (fd_count < fds.len) {
+                fds[fd_count] = sub.fd;
+                fd_count += 1;
+            }
+        }
+        var msg_copy: [4096]u8 = undefined;
+        const msg_len = msg.len;
+        @memcpy(msg_copy[0..msg_len], msg);
+
+        // mutex を解放してから送信
+        self.mutex.unlock();
+        defer self.mutex.lock();
+        for (fds[0..fd_count]) |fd| {
+            self.safeWriteLine(fd, msg_copy[0..msg_len]) catch {};
+        }
     }
 
     /// property_changed イベントを通知する。変更されたキーと値を含む。
@@ -744,7 +859,30 @@ pub const Inspector = struct {
 
         var evt_buf: [4096]u8 = undefined;
         const msg = self.fmtEventJson(&evt_buf, .property_changed, eid, key, value) orelse return;
-        self.broadcastEvent(.property_changed, eid, msg);
+
+        // 宛先 fd とメッセージを mutex 内でコピー
+        var fds: [32]std.posix.socket_t = undefined;
+        var fd_count: usize = 0;
+        for (self.subscriptions.items) |sub| {
+            if (sub.event != .property_changed) continue;
+            if (sub.eid_filter) |filter_eid| {
+                if (filter_eid != eid) continue;
+            }
+            if (fd_count < fds.len) {
+                fds[fd_count] = sub.fd;
+                fd_count += 1;
+            }
+        }
+        var msg_copy: [4096]u8 = undefined;
+        const msg_len = msg.len;
+        @memcpy(msg_copy[0..msg_len], msg);
+
+        // mutex を解放してから送信
+        self.mutex.unlock();
+        defer self.mutex.lock();
+        for (fds[0..fd_count]) |fd| {
+            self.safeWriteLine(fd, msg_copy[0..msg_len]) catch {};
+        }
     }
 
     /// 指定イベント・eid に対するサブスクライバが存在するか確認する。
@@ -760,27 +898,42 @@ pub const Inspector = struct {
     }
 
     /// イベント JSON を JSON-RPC 2.0 Notification 形式でバッファに書き込む。
+    /// 文字列フィールドは JSON エスケープされる。
     fn fmtEventJson(self: *Inspector, evt_buf: []u8, event: EventKind, eid: usize, prop_key: ?[]const u8, prop_value: ?[]const u8) ?[]const u8 {
         const elem = if (eid < self.elements.items.len) self.elements.items[eid] else return null;
+
+        // name と text をエスケープ (バッファ拡大)
+        var name_esc_buf: [4096]u8 = undefined;
+        const name_esc = protocol.jsonEscapeString(&name_esc_buf, elem.name) catch return null;
+        var text_esc_buf: [4096]u8 = undefined;
+        const text_esc = protocol.jsonEscapeString(&text_esc_buf, elem.text) catch return null;
 
         var offset: usize = 0;
         offset += (std.fmt.bufPrint(evt_buf[offset..],
             \\{{"jsonrpc":"2.0","method":"event.{s}","params":{{"eid":{d},"role":"{s}","name":"{s}","text":"{s}"
-        , .{ event.toString(), eid, elem.role.toString(), elem.name, elem.text }) catch return null).len;
+        , .{ event.toString(), eid, elem.role.toString(), name_esc, text_esc }) catch return null).len;
 
-        // カスタムプロパティを含める
+        // カスタムプロパティを含める (エスケープ済み)
         for (elem.properties) |prop| {
+            var key_esc_buf: [2048]u8 = undefined;
+            const key_esc = protocol.jsonEscapeString(&key_esc_buf, prop.key) catch return null;
+            var val_esc_buf: [2048]u8 = undefined;
+            const val_esc = protocol.jsonEscapeString(&val_esc_buf, prop.value) catch return null;
             offset += (std.fmt.bufPrint(evt_buf[offset..],
                 \\,"{s}":"{s}"
-            , .{ prop.key, prop.value }) catch break).len;
+            , .{ key_esc, val_esc }) catch return null).len;
         }
 
-        // property_changed の場合、変更されたキーと値を追加
+        // property_changed の場合、変更されたキーと値を追加 (エスケープ済み)
         if (prop_key) |key| {
             if (prop_value) |val| {
+                var pk_esc_buf: [512]u8 = undefined;
+                const pk_esc = protocol.jsonEscapeString(&pk_esc_buf, key) catch return null;
+                var pv_esc_buf: [512]u8 = undefined;
+                const pv_esc = protocol.jsonEscapeString(&pv_esc_buf, val) catch return null;
                 offset += (std.fmt.bufPrint(evt_buf[offset..],
                     \\,"key":"{s}","value":"{s}"
-                , .{ key, val }) catch return null).len;
+                , .{ pk_esc, pv_esc }) catch return null).len;
             }
         }
 
@@ -799,7 +952,7 @@ pub const Inspector = struct {
             if (sub.eid_filter) |filter_eid| {
                 if (filter_eid != eid) continue;
             }
-            protocol.writeLine(sub.fd, msg) catch {};
+            self.safeWriteLine(sub.fd, msg) catch {};
         }
     }
 

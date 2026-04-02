@@ -67,6 +67,6 @@ pub fn main() !void {
 
         var text_buf: [32]u8 = undefined;
         const hp_text = std.fmt.bufPrint(&text_buf, "HP: {d}", .{hp}) catch continue;
-        inspector.updateText(hp_eid, hp_text);
+        inspector.updateText(hp_eid, hp_text) catch {};
     }
 }

@@ -29,6 +29,7 @@ pub const DEFAULT_PORT: u16 = 9274;
 pub const ErrorCode = struct {
     // JSON-RPC 2.0 標準エラー
     pub const PARSE_ERROR: i32 = -32700;
+    pub const INVALID_REQUEST: i32 = -32600;
     pub const METHOD_NOT_FOUND: i32 = -32601;
     pub const INVALID_PARAMS: i32 = -32602;
     pub const INTERNAL_ERROR: i32 = -32603;
@@ -94,27 +95,68 @@ pub const ElementInfo = struct {
 // TCP ストリーム I/O — 改行区切りメッセージ
 // ================================================================
 
-/// ストリームから1行読み取る。
-pub fn readLine(handle: std.posix.socket_t, buf: []u8) ![]const u8 {
-    var i: usize = 0;
-    while (i < buf.len) {
-        var byte_buf: [1]u8 = undefined;
-        const n = std.posix.read(handle, &byte_buf) catch return error.ReadError;
-        if (n == 0) return error.EndOfStream;
-        if (byte_buf[0] == '\n') return buf[0..i];
-        buf[i] = byte_buf[0];
-        i += 1;
+/// バッファ付きライン読み取り。複数バイトを一度に read して改行を探索する。
+pub const LineReader = struct {
+    handle: std.posix.socket_t,
+    internal_buf: [4096]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    pub fn init(handle: std.posix.socket_t) LineReader {
+        return .{ .handle = handle };
     }
-    return error.MessageTooLong;
+
+    /// 1行読み取ってユーザーバッファにコピーする。
+    pub fn readLine(self: *LineReader, buf: []u8) ![]const u8 {
+        var out_pos: usize = 0;
+        while (true) {
+            // 内部バッファにデータがあれば改行を探す
+            while (self.start < self.end) {
+                const ch = self.internal_buf[self.start];
+                self.start += 1;
+                if (ch == '\n') return buf[0..out_pos];
+                if (out_pos >= buf.len) return error.MessageTooLong;
+                buf[out_pos] = ch;
+                out_pos += 1;
+            }
+            // 内部バッファが空 → ソケットから読み込み
+            self.start = 0;
+            self.end = std.posix.read(self.handle, &self.internal_buf) catch return error.ReadError;
+            if (self.end == 0) {
+                if (out_pos > 0) return error.EndOfStream; // 不完全な行
+                return error.EndOfStream;
+            }
+        }
+    }
+};
+
+/// ストリームから1行読み取る (非バッファリング版、後方互換用)。
+pub fn readLine(handle: std.posix.socket_t, buf: []u8) ![]const u8 {
+    var reader = LineReader.init(handle);
+    return reader.readLine(buf);
 }
 
 /// ストリームに1行書き込む (改行付き)。
+/// data + "\n" を連結バッファ経由で送信し、分離 write による混線を防止する。
 pub fn writeLine(handle: std.posix.socket_t, data: []const u8) !void {
-    var total: usize = 0;
-    while (total < data.len) {
-        total += std.posix.write(handle, data[total..]) catch return error.WriteError;
+    // スタックバッファで結合。大きなメッセージは分割送信だが "\n" だけ別 write にはしない。
+    var stack_buf: [8200]u8 = undefined;
+    if (data.len + 1 <= stack_buf.len) {
+        @memcpy(stack_buf[0..data.len], data);
+        stack_buf[data.len] = '\n';
+        const combined = stack_buf[0 .. data.len + 1];
+        var total: usize = 0;
+        while (total < combined.len) {
+            total += std.posix.write(handle, combined[total..]) catch return error.WriteError;
+        }
+    } else {
+        // バッファに収まらない場合 (screenshot 等): data を送信後、改行をすぐ送信
+        var total: usize = 0;
+        while (total < data.len) {
+            total += std.posix.write(handle, data[total..]) catch return error.WriteError;
+        }
+        _ = std.posix.write(handle, "\n") catch return error.WriteError;
     }
-    _ = std.posix.write(handle, "\n") catch return error.WriteError;
 }
 
 // ================================================================
@@ -122,8 +164,9 @@ pub fn writeLine(handle: std.posix.socket_t, data: []const u8) !void {
 // ================================================================
 
 /// JSON-RPC 2.0 リクエストのパース結果。
+/// id が null の場合は Notification (応答不要)。
 pub const ParsedRequest = struct {
-    id: i64,
+    id: ?i64,
     method: []const u8,
     params: ?std.json.ObjectMap,
 };
@@ -142,10 +185,11 @@ pub fn parseRequest(arena: std.mem.Allocator, line: []const u8) !ParsedRequest {
         else => return error.InvalidMessage,
     } else return error.InvalidMessage;
 
-    const id: i64 = if (obj.get("id")) |v| switch (v) {
+    const id: ?i64 = if (obj.get("id")) |v| switch (v) {
         .integer => |i| i,
-        else => 0,
-    } else 0;
+        .null => null, // JSON null の id は仕様上有効 (パースエラー応答用)
+        else => return error.InvalidMessage, // 型不正は拒否
+    } else null; // id フィールドなし = notification
 
     const params: ?std.json.ObjectMap = if (obj.get("params")) |v| switch (v) {
         .object => |o| o,
@@ -253,33 +297,151 @@ pub fn hasKey(obj: ?std.json.ObjectMap, key: []const u8) bool {
 }
 
 // ================================================================
+// JSON 文字列エスケープ
+// ================================================================
+
+/// JSON 文字列をエスケープして dest バッファに書き込む (引用符なし)。
+/// `"`, `\`, 制御文字をエスケープし、`<` は `\u003c` にする。
+/// src/json.zig の writeJsonString と同じエスケープルール。
+pub fn jsonEscapeString(dest: []u8, src: []const u8) ![]const u8 {
+    var i: usize = 0;
+    for (src) |ch| {
+        switch (ch) {
+            '"' => {
+                if (i + 2 > dest.len) return error.NoSpaceLeft;
+                dest[i] = '\\';
+                dest[i + 1] = '"';
+                i += 2;
+            },
+            '\\' => {
+                if (i + 2 > dest.len) return error.NoSpaceLeft;
+                dest[i] = '\\';
+                dest[i + 1] = '\\';
+                i += 2;
+            },
+            '\n' => {
+                if (i + 2 > dest.len) return error.NoSpaceLeft;
+                dest[i] = '\\';
+                dest[i + 1] = 'n';
+                i += 2;
+            },
+            '\r' => {
+                if (i + 2 > dest.len) return error.NoSpaceLeft;
+                dest[i] = '\\';
+                dest[i + 1] = 'r';
+                i += 2;
+            },
+            '\t' => {
+                if (i + 2 > dest.len) return error.NoSpaceLeft;
+                dest[i] = '\\';
+                dest[i + 1] = 't';
+                i += 2;
+            },
+            '<' => {
+                if (i + 6 > dest.len) return error.NoSpaceLeft;
+                @memcpy(dest[i..][0..6], "\\u003c");
+                i += 6;
+            },
+            else => {
+                if (ch < 0x20) {
+                    if (i + 6 > dest.len) return error.NoSpaceLeft;
+                    const hex_result = std.fmt.bufPrint(dest[i..][0..6], "\\u{x:0>4}", .{ch}) catch return error.NoSpaceLeft;
+                    i += hex_result.len;
+                } else {
+                    if (i >= dest.len) return error.NoSpaceLeft;
+                    dest[i] = ch;
+                    i += 1;
+                }
+            },
+        }
+    }
+    return dest[0..i];
+}
+
+// ================================================================
 // JSON-RPC 2.0 レスポンス生成ヘルパー
 // ================================================================
 
+/// id を JSON 形式でバッファに書き込む (数値 or null)。
+pub fn fmtId(id_buf: []u8, id: ?i64) ![]const u8 {
+    if (id) |i| {
+        return std.fmt.bufPrint(id_buf, "{d}", .{i});
+    } else {
+        return "null";
+    }
+}
+
 /// 成功レスポンス (result にカスタム JSON を埋め込む)。
-pub fn fmtResult(buf: []u8, id: i64, result_body: []const u8) ![]const u8 {
+pub fn fmtResult(buf: []u8, id: ?i64, result_body: []const u8) ![]const u8 {
+    var id_buf: [24]u8 = undefined;
+    const id_str = try fmtId(&id_buf, id);
     return std.fmt.bufPrint(buf,
-        \\{{"jsonrpc":"2.0","result":{s},"id":{d}}}
-    , .{ result_body, id });
+        \\{{"jsonrpc":"2.0","result":{s},"id":{s}}}
+    , .{ result_body, id_str });
 }
 
 /// 成功レスポンス (result が空オブジェクト)。
-pub fn fmtEmptyResult(buf: []u8, id: i64) ![]const u8 {
+pub fn fmtEmptyResult(buf: []u8, id: ?i64) ![]const u8 {
+    var id_buf: [24]u8 = undefined;
+    const id_str = try fmtId(&id_buf, id);
     return std.fmt.bufPrint(buf,
-        \\{{"jsonrpc":"2.0","result":{{}},"id":{d}}}
-    , .{id});
+        \\{{"jsonrpc":"2.0","result":{{}},"id":{s}}}
+    , .{id_str});
 }
 
-/// エラーレスポンス。
-pub fn fmtError(buf: []u8, id: i64, code: i32, msg: []const u8) ![]const u8 {
+/// エラーレスポンス。msg は JSON エスケープされる。
+pub fn fmtError(buf: []u8, id: ?i64, code: i32, msg: []const u8) ![]const u8 {
+    var esc_buf: [512]u8 = undefined;
+    const escaped_msg = try jsonEscapeString(&esc_buf, msg);
+    var id_buf: [24]u8 = undefined;
+    const id_str = try fmtId(&id_buf, id);
     return std.fmt.bufPrint(buf,
-        \\{{"jsonrpc":"2.0","error":{{"code":{d},"message":"{s}"}},"id":{d}}}
-    , .{ code, msg, id });
+        \\{{"jsonrpc":"2.0","error":{{"code":{d},"message":"{s}"}},"id":{s}}}
+    , .{ code, escaped_msg, id_str });
 }
 
 // ================================================================
 // テスト
 // ================================================================
+
+test "jsonEscapeString: 特殊文字のエスケープ" {
+    var buf: [256]u8 = undefined;
+
+    // 基本エスケープ
+    const r1 = try jsonEscapeString(&buf, "hello");
+    try std.testing.expectEqualStrings("hello", r1);
+
+    // ダブルクォート
+    const r2 = try jsonEscapeString(&buf, "say \"hi\"");
+    try std.testing.expectEqualStrings("say \\\"hi\\\"", r2);
+
+    // バックスラッシュ
+    const r3 = try jsonEscapeString(&buf, "a\\b");
+    try std.testing.expectEqualStrings("a\\\\b", r3);
+
+    // 改行・タブ
+    const r4 = try jsonEscapeString(&buf, "line1\nline2\ttab");
+    try std.testing.expectEqualStrings("line1\\nline2\\ttab", r4);
+
+    // < のエスケープ
+    const r5 = try jsonEscapeString(&buf, "<script>");
+    try std.testing.expectEqualStrings("\\u003cscript>", r5);
+
+    // 制御文字
+    const r6 = try jsonEscapeString(&buf, "null\x00char");
+    try std.testing.expectEqualStrings("null\\u0000char", r6);
+}
+
+test "fmtError: 特殊文字を含むメッセージがエスケープされる" {
+    var buf: [512]u8 = undefined;
+    const result = try fmtError(&buf, 1, ErrorCode.INTERNAL_ERROR, "value has \"quotes\" and \\backslash");
+    // パース可能な JSON であることを確認
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), result, .{});
+    const err_obj = parsed.object.get("error").?.object;
+    try std.testing.expectEqualStrings("value has \"quotes\" and \\backslash", err_obj.get("message").?.string);
+}
 
 test "fmtResult: カスタム result body" {
     var buf: [256]u8 = undefined;
@@ -359,7 +521,7 @@ test "parseRequest: 基本リクエスト" {
     const req = try parseRequest(arena.allocator(),
         \\{"jsonrpc":"2.0","method":"find","params":{"role":"button","name":"OK"},"id":3}
     );
-    try std.testing.expectEqual(@as(i64, 3), req.id);
+    try std.testing.expectEqual(@as(?i64, 3), req.id);
     try std.testing.expectEqualStrings("find", req.method);
     try std.testing.expectEqualStrings("button", getStr(req.params, "role").?);
     try std.testing.expectEqualStrings("OK", getStr(req.params, "name").?);
