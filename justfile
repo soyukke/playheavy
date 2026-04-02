@@ -75,6 +75,14 @@ test-showcase:
     swiftc -o zig-out/bin/showcase_app examples/showcase_app.swift -framework Cocoa
     PYTHONPATH=python python examples/test_showcase.py
 
+# JSON-RPC 2.0 検証テストサーバー起動
+jsonrpc-server:
+    zig build example-jsonrpc-test
+
+# JSON-RPC 2.0 検証テスト実行
+test-jsonrpc:
+    PYTHONPATH=python python examples/test_jsonrpc.py
+
 # キャッシュ・出力クリア
 clean:
     rm -rf .zig-cache zig-out

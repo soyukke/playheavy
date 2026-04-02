@@ -138,4 +138,25 @@ pub fn build(b: *std.Build) void {
 
     const insp_step = b.step("example-inspector", "Run Inspector SDK demo");
     insp_step.dependOn(&insp_run.step);
+
+    // Example: jsonrpc_test_server (JSON-RPC 2.0 検証用)
+    const jsonrpc_mod = b.createModule(.{
+        .root_source_file = b.path("examples/jsonrpc_test_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    jsonrpc_mod.addImport("playheavy", lib_mod);
+
+    const jsonrpc_exe = b.addExecutable(.{
+        .name = "jsonrpc_test_server",
+        .root_module = jsonrpc_mod,
+    });
+    b.installArtifact(jsonrpc_exe);
+
+    const jsonrpc_run = b.addRunArtifact(jsonrpc_exe);
+    jsonrpc_run.step.dependOn(b.getInstallStep());
+
+    const jsonrpc_step = b.step("example-jsonrpc-test", "Run JSON-RPC 2.0 test server");
+    jsonrpc_step.dependOn(&jsonrpc_run.step);
 }
