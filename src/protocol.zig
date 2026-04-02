@@ -130,32 +130,35 @@ pub const LineReader = struct {
     }
 };
 
-/// ストリームから1行読み取る (非バッファリング版、後方互換用)。
-pub fn readLine(handle: std.posix.socket_t, buf: []u8) ![]const u8 {
-    var reader = LineReader.init(handle);
-    return reader.readLine(buf);
-}
-
 /// ストリームに1行書き込む (改行付き)。
 /// data + "\n" を連結バッファ経由で送信し、分離 write による混線を防止する。
 pub fn writeLine(handle: std.posix.socket_t, data: []const u8) !void {
-    // スタックバッファで結合。大きなメッセージは分割送信だが "\n" だけ別 write にはしない。
-    var stack_buf: [8200]u8 = undefined;
-    if (data.len + 1 <= stack_buf.len) {
-        @memcpy(stack_buf[0..data.len], data);
-        stack_buf[data.len] = '\n';
-        const combined = stack_buf[0 .. data.len + 1];
-        var total: usize = 0;
-        while (total < combined.len) {
-            total += std.posix.write(handle, combined[total..]) catch return error.WriteError;
+    // iovec で data + "\n" を writev する。
+    // 単一 syscall で改行込みの送信を試みるため、大半のケースで分離 write を回避できる。
+    // 完全な排他保証が必要な場合は呼び出し側で mutex 等を使うこと。
+    var vecs = [_]std.posix.iovec_const{
+        .{ .base = data.ptr, .len = data.len },
+        .{ .base = "\n", .len = 1 },
+    };
+    var total: usize = 0;
+    const total_len = data.len + 1;
+    while (total < total_len) {
+        const written = std.posix.writev(handle, &vecs) catch return error.WriteError;
+        if (written == 0) return error.WriteError;
+        total += written;
+        // writev が部分書き込みした場合、iovec を進める
+        var remaining = written;
+        for (&vecs) |*v| {
+            if (remaining >= v.len) {
+                remaining -= v.len;
+                v.base += v.len;
+                v.len = 0;
+            } else {
+                v.base += remaining;
+                v.len -= remaining;
+                break;
+            }
         }
-    } else {
-        // バッファに収まらない場合 (screenshot 等): data を送信後、改行をすぐ送信
-        var total: usize = 0;
-        while (total < data.len) {
-            total += std.posix.write(handle, data[total..]) catch return error.WriteError;
-        }
-        _ = std.posix.write(handle, "\n") catch return error.WriteError;
     }
 }
 
@@ -200,8 +203,9 @@ pub fn parseRequest(arena: std.mem.Allocator, line: []const u8) !ParsedRequest {
 }
 
 /// JSON-RPC 2.0 レスポンスのパース結果。
+/// id が null の場合はパースエラー応答 (JSON-RPC 2.0 §5.1: id が特定できない場合 null)。
 pub const ParsedResponse = struct {
-    id: i64,
+    id: ?i64,
     result: ?std.json.ObjectMap,
     err_code: ?i32,
     err_message: ?[]const u8,
@@ -219,10 +223,11 @@ pub fn parseResponse(arena: std.mem.Allocator, line: []const u8) !ParsedResponse
     if (parsed != .object) return error.ParseError;
     const obj = parsed.object;
 
-    const id: i64 = if (obj.get("id")) |v| switch (v) {
+    const id: ?i64 = if (obj.get("id")) |v| switch (v) {
         .integer => |i| i,
-        else => 0,
-    } else 0;
+        .null => null,
+        else => return error.ParseError, // id の型が不正
+    } else null;
 
     // エラーレスポンスかチェック
     if (obj.get("error")) |err_val| {
@@ -549,7 +554,7 @@ test "parseResponse: 成功レスポンス" {
     const resp = try parseResponse(arena.allocator(),
         \\{"jsonrpc":"2.0","result":{"eid":5,"role":"button"},"id":2}
     );
-    try std.testing.expectEqual(@as(i64, 2), resp.id);
+    try std.testing.expectEqual(@as(?i64, 2), resp.id);
     try std.testing.expect(!resp.isError());
     try std.testing.expectEqual(@as(i64, 5), getInt(resp.result.?, "eid").?);
     try std.testing.expectEqualStrings("button", getStr(resp.result.?, "role").?);
@@ -561,7 +566,7 @@ test "parseResponse: エラーレスポンス" {
     const resp = try parseResponse(arena.allocator(),
         \\{"jsonrpc":"2.0","error":{"code":1,"message":"not found"},"id":4}
     );
-    try std.testing.expectEqual(@as(i64, 4), resp.id);
+    try std.testing.expectEqual(@as(?i64, 4), resp.id);
     try std.testing.expect(resp.isError());
     try std.testing.expectEqual(@as(i32, 1), resp.err_code.?);
     try std.testing.expectEqualStrings("not found", resp.err_message.?);
@@ -575,6 +580,42 @@ test "parseResponse: 空 result" {
     );
     try std.testing.expect(!resp.isError());
     try std.testing.expect(resp.result != null);
+}
+
+test "parseResponse: id=0 は有効な id として扱う" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const resp = try parseResponse(arena.allocator(),
+        \\{"jsonrpc":"2.0","result":{},"id":0}
+    );
+    try std.testing.expectEqual(@as(?i64, 0), resp.id);
+}
+
+test "parseResponse: id フィールド欠落は null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const resp = try parseResponse(arena.allocator(),
+        \\{"jsonrpc":"2.0","result":{}}
+    );
+    try std.testing.expectEqual(@as(?i64, null), resp.id);
+}
+
+test "parseResponse: id が JSON null の場合は null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const resp = try parseResponse(arena.allocator(),
+        \\{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse error"},"id":null}
+    );
+    try std.testing.expectEqual(@as(?i64, null), resp.id);
+    try std.testing.expect(resp.isError());
+}
+
+test "parseResponse: id が文字列の場合はエラー" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.ParseError, parseResponse(arena.allocator(),
+        \\{"jsonrpc":"2.0","result":{},"id":"abc"}
+    ));
 }
 
 test "getStr / getInt / getFloat / getBool: 型安全な抽出" {

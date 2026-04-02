@@ -13,6 +13,7 @@ pub const InspectorClient = struct {
     allocator: std.mem.Allocator,
     fd: std.posix.socket_t,
     next_id: i64,
+    reader: protocol.LineReader,
 
     /// Inspector に接続する。
     pub fn connect(allocator: std.mem.Allocator, port: u16) !InspectorClient {
@@ -24,6 +25,7 @@ pub const InspectorClient = struct {
             .allocator = allocator,
             .fd = fd,
             .next_id = 1,
+            .reader = protocol.LineReader.init(fd),
         };
     }
 
@@ -33,7 +35,7 @@ pub const InspectorClient = struct {
 
     fn readResponseLine(self: *InspectorClient, buf: []u8, expected_id: i64) ![]const u8 {
         while (true) {
-            const line = try protocol.readLine(self.fd, buf);
+            const line = try self.reader.readLine(buf);
 
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
@@ -53,7 +55,7 @@ pub const InspectorClient = struct {
             };
 
             const resp = try protocol.parseResponse(arena.allocator(), line);
-            if (resp.id != expected_id) return error.UnexpectedResponse;
+            if (resp.id == null or resp.id.? != expected_id) return error.UnexpectedResponse;
             return line;
         }
     }
