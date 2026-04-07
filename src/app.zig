@@ -41,7 +41,7 @@ pub const App = struct {
     inspector: ?InspectorClient,
     timeout_ms: u64,
     poll_interval_ms: u64,
-    last_error_buf: [512]u8,
+    last_error_buf: [1024]u8,
     last_error_len: usize,
 
     /// PID を指定してアプリに接続する (Accessibility API)。
@@ -195,6 +195,12 @@ pub const App = struct {
     pub fn press(self: *App, key_name: []const u8, modifiers: keyboard.Modifiers) !void {
         _ = self;
         try keyboard.pressKey(key_name, modifiers);
+    }
+
+    /// 複合キーを1回の呼び出しで送信する。例: "Cmd+Shift+a", "Ctrl+c"。
+    pub fn hotkey(self: *App, combo: []const u8) !void {
+        _ = self;
+        try keyboard.hotkey(combo);
     }
 
     /// 文字列をタイプする (1文字ずつキーイベント送信)。

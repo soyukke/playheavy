@@ -105,6 +105,22 @@ pub extern fn CGWindowListCreateImage(
 ) ?CGImageRef;
 pub extern fn CGImageRelease(image: CGImageRef) void;
 
+// --- CGWindowList (PID → WindowID 検索用) ---
+
+pub const kCGWindowListOptionOnScreenOnly: u32 = (1 << 0);
+pub const kCGWindowListExcludeDesktopElements: u32 = (1 << 4);
+pub const kCGNullWindowID: CGWindowID = 0;
+
+pub extern fn CGWindowListCopyWindowInfo(
+    option: u32,
+    relativeToWindow: CGWindowID,
+) ?CFArrayRef;
+
+// kCGWindowOwnerPID / kCGWindowNumber — CFString 定数
+pub extern const kCGWindowOwnerPID: CFStringRef;
+pub extern const kCGWindowNumber: CFStringRef;
+pub extern const kCGWindowLayer: CFStringRef;
+
 // --- AXValue (位置・サイズ取得用) ---
 
 pub const AXValueType = c_int;
@@ -363,11 +379,18 @@ pub extern fn CFBooleanGetValue(boolean: *const CFBoolean) bool;
 pub extern fn CFGetTypeID(cf: CFTypeRef) CFTypeID;
 pub extern fn CFBooleanGetTypeID() CFTypeID;
 
+// --- CFDictionary ---
+
+pub const CFDictionary = opaque {};
+pub const CFDictionaryRef = *const CFDictionary;
+pub extern fn CFDictionaryGetValue(theDict: CFDictionaryRef, key: CFTypeRef) ?CFTypeRef;
+
 // --- CFNumber ---
 
 pub const CFNumber = opaque {};
 pub const CFNumberRef = *const CFNumber;
 pub const CFNumberType = CFIndex;
+pub const kCFNumberSInt32Type: CFNumberType = 3;
 pub const kCFNumberIntType: CFNumberType = 9;
 pub const kCFNumberSInt64Type: CFNumberType = 4;
 pub extern fn CFNumberGetTypeID() CFTypeID;

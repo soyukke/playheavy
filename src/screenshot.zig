@@ -53,6 +53,54 @@ pub fn captureWindow(window_id: c.CGWindowID) !CaptureResult {
     return .{ .image = image };
 }
 
+/// PID からメインウィンドウの CGWindowID を取得する。
+/// レイヤー 0 (通常ウィンドウ) の最初のウィンドウを返す。
+pub fn findWindowIdByPid(pid: i32) !c.CGWindowID {
+    const info_list = c.CGWindowListCopyWindowInfo(
+        c.kCGWindowListOptionOnScreenOnly | c.kCGWindowListExcludeDesktopElements,
+        c.kCGNullWindowID,
+    ) orelse return error.CaptureFailure;
+    defer cf.release(info_list);
+
+    const count: usize = @intCast(c.CFArrayGetCount(info_list));
+    for (0..count) |i| {
+        const dict: c.CFDictionaryRef = @ptrCast(@alignCast(
+            c.CFArrayGetValueAtIndex(info_list, @intCast(i)),
+        ));
+
+        // PID をチェック
+        const pid_ref: *const c.CFNumber = @ptrCast(@alignCast(
+            c.CFDictionaryGetValue(dict, @ptrCast(c.kCGWindowOwnerPID)) orelse continue,
+        ));
+        var owner_pid: i32 = 0;
+        if (!c.CFNumberGetValue(pid_ref, c.kCFNumberSInt32Type, @ptrCast(&owner_pid))) continue;
+        if (owner_pid != pid) continue;
+
+        // レイヤー 0 (通常ウィンドウ) のみ
+        const layer_ref: *const c.CFNumber = @ptrCast(@alignCast(
+            c.CFDictionaryGetValue(dict, @ptrCast(c.kCGWindowLayer)) orelse continue,
+        ));
+        var layer: i32 = 0;
+        if (!c.CFNumberGetValue(layer_ref, c.kCFNumberSInt32Type, @ptrCast(&layer))) continue;
+        if (layer != 0) continue;
+
+        // ウィンドウ番号を取得
+        const wid_ref: *const c.CFNumber = @ptrCast(@alignCast(
+            c.CFDictionaryGetValue(dict, @ptrCast(c.kCGWindowNumber)) orelse continue,
+        ));
+        var wid: i32 = 0;
+        if (!c.CFNumberGetValue(wid_ref, c.kCFNumberSInt32Type, @ptrCast(&wid))) continue;
+        return @intCast(wid);
+    }
+    return error.CaptureFailure;
+}
+
+/// PID を指定してウィンドウをキャプチャする。
+pub fn captureWindowByPid(pid: i32) !CaptureResult {
+    const wid = try findWindowIdByPid(pid);
+    return captureWindow(wid);
+}
+
 /// CGImage を PNG バイト列に変換する (ImageIO 使用)。
 pub fn imageToPng(image: c.CGImageRef) !PngData {
     const data = c.CFDataCreateMutable(c.kCFAllocatorDefault, 0) orelse

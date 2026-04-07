@@ -31,6 +31,16 @@ fn errToCode(err: anyerror) c_int {
     };
 }
 
+/// セレクタ文字列をフォーマットする (エラーメッセージ用)。
+fn fmtSelector(buf: *[256]u8, role: ?[]const u8, label: []const u8, label_val: ?[]const u8) []const u8 {
+    const result = std.fmt.bufPrint(buf, "role={s}, {s}={s}", .{
+        role orelse "*",
+        label,
+        label_val orelse "*",
+    }) catch return "?";
+    return result;
+}
+
 // ================================================================
 // App ライフサイクル
 // ================================================================
@@ -70,7 +80,9 @@ export fn ph_app_destroy(handle: *anyopaque) void {
 export fn ph_click(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     app.click(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("click({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -80,7 +92,9 @@ export fn ph_click(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const 
 export fn ph_click_desc(handle: *anyopaque, role: ?[*:0]const u8, description: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     app.click(.{ .role = span(role), .description = span(description) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "desc", span(description));
+        app.setError("click({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -89,8 +103,9 @@ export fn ph_click_desc(handle: *anyopaque, role: ?[*:0]const u8, description: ?
 /// OCR テキスト検索でクリック (auto-wait)。
 export fn ph_click_by_text(handle: *anyopaque, text: [*:0]const u8) c_int {
     const app = getApp(handle);
-    app.clickByText(std.mem.span(text)) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    const text_s = std.mem.span(text);
+    app.clickByText(text_s) catch |e| {
+        app.setError("clickByText(\"{s}\"): {s}", .{ text_s, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -100,7 +115,9 @@ export fn ph_click_by_text(handle: *anyopaque, text: [*:0]const u8) c_int {
 export fn ph_fill(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, value: [*:0]const u8) c_int {
     const app = getApp(handle);
     app.fill(.{ .role = span(role), .title = span(title) }, std.mem.span(value)) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("fill({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -110,7 +127,9 @@ export fn ph_fill(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u
 export fn ph_get_text(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8, out_buf: [*]u8, buf_size: usize) c_int {
     const app = getApp(handle);
     const text = app.getText(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("getText({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     defer c_alloc.free(text);
@@ -128,15 +147,34 @@ export fn ph_get_text(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]con
 // スクリーンショット
 // ================================================================
 
+/// PID 指定でスクリーンショットを取得し、PNG データをバッファに書き込む。
+/// 成功時は PNG データのバイト数を返す。失敗時は負のエラーコード。
+export fn ph_screenshot_pid(pid: c_int, out_buf: [*]u8, buf_size: usize) c_int {
+    const screenshot = playheavy.screenshot;
+    const capture = screenshot.captureWindowByPid(pid) catch return -5;
+    defer capture.deinit();
+
+    const png = screenshot.imageToPng(capture.image) catch return -6;
+    defer png.deinit();
+
+    const data = png.slice();
+    if (data.len > buf_size) {
+        return -10; // バッファ不足
+    }
+    @memcpy(out_buf[0..data.len], data);
+    return @intCast(data.len);
+}
+
 /// ベースライン比較。match_ratio < threshold なら負のエラーコード。
 export fn ph_assert_screenshot(handle: *anyopaque, name: [*:0]const u8, threshold: f64) c_int {
     const app = getApp(handle);
-    const result = app.assertScreenshot(std.mem.span(name), threshold) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    const name_s = std.mem.span(name);
+    const result = app.assertScreenshot(name_s, threshold) catch |e| {
+        app.setError("assertScreenshot(\"{s}\"): {s}", .{ name_s, @errorName(e) });
         return errToCode(e);
     };
     if (result.match_ratio < threshold) {
-        app.setError("screenshot mismatch: ratio={d:.4} < threshold={d:.4}", .{ result.match_ratio, threshold });
+        app.setError("assertScreenshot(\"{s}\"): mismatch ratio={d:.4} < threshold={d:.4}", .{ name_s, result.match_ratio, threshold });
         return -2;
     }
     return 0;
@@ -153,8 +191,9 @@ export fn ph_wait_for_text(handle: *anyopaque, text: [*:0]const u8, timeout_ms: 
     if (timeout_ms > 0) app.setTimeout(timeout_ms);
     defer app.setTimeout(old_timeout);
 
-    const match = app.waitForText(std.mem.span(text)) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    const text_s = std.mem.span(text);
+    const match = app.waitForText(text_s) catch |e| {
+        app.setError("waitForText(\"{s}\", timeout={d}ms): {s}", .{ text_s, app.timeout_ms, @errorName(e) });
         return errToCode(e);
     };
     c_alloc.free(match.text);
@@ -169,7 +208,7 @@ export fn ph_wait_for_stable(handle: *anyopaque, timeout_ms: u64) c_int {
     defer app.setTimeout(old_timeout);
 
     app.waitForStable() catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        app.setError("waitForStable(timeout={d}ms): {s}", .{ app.timeout_ms, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -209,7 +248,7 @@ export fn ph_app_launch(app_name: [*:0]const u8) ?*anyopaque {
 export fn ph_app_terminate(handle: *anyopaque) c_int {
     const app = getApp(handle);
     app.terminate() catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        app.setError("terminate: {s}", .{@errorName(e)});
         return errToCode(e);
     };
     return 0;
@@ -223,7 +262,9 @@ export fn ph_app_terminate(handle: *anyopaque) c_int {
 export fn ph_focus(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     app.focusElement(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("focus({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -233,7 +274,7 @@ export fn ph_focus(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const 
 export fn ph_raise_window(handle: *anyopaque) c_int {
     const app = getApp(handle);
     app.raiseWindow() catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        app.setError("raiseWindow: {s}", .{@errorName(e)});
         return errToCode(e);
     };
     return 0;
@@ -246,14 +287,26 @@ export fn ph_raise_window(handle: *anyopaque) c_int {
 /// キーを押す。flags: 1=Shift, 2=Ctrl, 4=Alt, 8=Cmd。
 export fn ph_press(handle: *anyopaque, key_name: [*:0]const u8, flags: u32) c_int {
     const app = getApp(handle);
+    const key_s = std.mem.span(key_name);
     const modifiers = keyboard.Modifiers{
         .shift = (flags & 1) != 0,
         .control = (flags & 2) != 0,
         .alt = (flags & 4) != 0,
         .command = (flags & 8) != 0,
     };
-    app.press(std.mem.span(key_name), modifiers) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    app.press(key_s, modifiers) catch |e| {
+        app.setError("press(\"{s}\", flags={d}): {s}", .{ key_s, flags, @errorName(e) });
+        return errToCode(e);
+    };
+    return 0;
+}
+
+/// 複合キーを1回で送信する。combo は "Cmd+Shift+a" 形式。
+export fn ph_hotkey(handle: *anyopaque, combo: [*:0]const u8) c_int {
+    const app = getApp(handle);
+    const combo_s = std.mem.span(combo);
+    app.hotkey(combo_s) catch |e| {
+        app.setError("hotkey(\"{s}\"): {s}", .{ combo_s, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -262,8 +315,9 @@ export fn ph_press(handle: *anyopaque, key_name: [*:0]const u8, flags: u32) c_in
 /// 文字列をタイプする。
 export fn ph_type_text(handle: *anyopaque, text: [*:0]const u8) c_int {
     const app = getApp(handle);
-    app.typeText(std.mem.span(text)) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    const text_s = std.mem.span(text);
+    app.typeText(text_s) catch |e| {
+        app.setError("typeText(\"{s}\"): {s}", .{ text_s, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -277,7 +331,7 @@ export fn ph_type_text(handle: *anyopaque, text: [*:0]const u8) c_int {
 export fn ph_scroll(handle: *anyopaque, delta_x: i32, delta_y: i32) c_int {
     const app = getApp(handle);
     app.scroll(delta_x, delta_y) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        app.setError("scroll(dx={d}, dy={d}): {s}", .{ delta_x, delta_y, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -291,7 +345,9 @@ export fn ph_scroll(handle: *anyopaque, delta_x: i32, delta_y: i32) c_int {
 export fn ph_is_enabled(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     const result = app.isEnabled(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("isEnabled({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return if (result) 1 else 0;
@@ -301,7 +357,9 @@ export fn ph_is_enabled(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]c
 export fn ph_is_focused(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     const result = app.isFocused(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("isFocused({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return if (result) 1 else 0;
@@ -311,7 +369,9 @@ export fn ph_is_focused(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]c
 export fn ph_is_visible(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     const result = app.isVisible(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("isVisible({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return if (result) 1 else 0;
@@ -321,7 +381,9 @@ export fn ph_is_visible(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]c
 export fn ph_is_checked(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]const u8) c_int {
     const app = getApp(handle);
     const result = app.isChecked(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("isChecked({s}): {s}", .{ sel, @errorName(e) });
         return errToCode(e);
     };
     return if (result) 1 else 0;
@@ -338,8 +400,11 @@ export fn ph_expect_text(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0]
     if (timeout_ms > 0) app.setTimeout(timeout_ms);
     defer app.setTimeout(old_timeout);
 
-    app.expectText(.{ .role = span(role), .title = span(title) }, std.mem.span(expected)) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    const expected_s = std.mem.span(expected);
+    app.expectText(.{ .role = span(role), .title = span(title) }, expected_s) catch |e| {
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("expectText({s}, expected=\"{s}\", timeout={d}ms): {s}", .{ sel, expected_s, app.timeout_ms, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -352,8 +417,11 @@ export fn ph_expect_title(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*:0
     if (timeout_ms > 0) app.setTimeout(timeout_ms);
     defer app.setTimeout(old_timeout);
 
-    app.expectTitle(.{ .role = span(role), .title = span(title) }, std.mem.span(expected)) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+    const expected_s = std.mem.span(expected);
+    app.expectTitle(.{ .role = span(role), .title = span(title) }, expected_s) catch |e| {
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("expectTitle({s}, expected=\"{s}\", timeout={d}ms): {s}", .{ sel, expected_s, app.timeout_ms, @errorName(e) });
         return errToCode(e);
     };
     return 0;
@@ -367,7 +435,9 @@ export fn ph_expect_enabled(handle: *anyopaque, role: ?[*:0]const u8, title: ?[*
     defer app.setTimeout(old_timeout);
 
     app.expectEnabled(.{ .role = span(role), .title = span(title) }) catch |e| {
-        app.setError("{s}", .{@errorName(e)});
+        var sel_buf: [256]u8 = undefined;
+        const sel = fmtSelector(&sel_buf, span(role), "title", span(title));
+        app.setError("expectEnabled({s}, timeout={d}ms): {s}", .{ sel, app.timeout_ms, @errorName(e) });
         return errToCode(e);
     };
     return 0;

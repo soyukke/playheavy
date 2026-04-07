@@ -2,6 +2,9 @@
 //
 // CGEventCreateKeyboardEvent + CGEventPost でキーボードイベントを送信する。
 // mouse.zig と同じパターン。
+// - press / pressKey: 単一キー＋修飾キーの押下
+// - hotkey: "Cmd+Shift+a" 形式の複合キー文字列をパースして送信
+// - typeText: 文字列を1文字ずつ送信
 
 const std = @import("std");
 const c = @import("ax/bindings.zig");
@@ -56,6 +59,71 @@ pub fn press(keycode: u16, modifiers: Modifiers) KeyboardError!void {
 pub fn pressKey(name: []const u8, modifiers: Modifiers) KeyboardError!void {
     const keycode = keyNameToCode(name) orelse return error.UnknownKey;
     try press(keycode, modifiers);
+}
+
+/// 複合キー文字列をパースして1回で送信する。
+/// 例: "Cmd+Shift+a", "Ctrl+Alt+Delete", "Cmd+c"。
+/// "+" 区切りで修飾キー (Cmd/Ctrl/Alt/Shift) とキー名を指定する。
+/// 最後のトークンがキー名、それ以外が修飾キーとして解釈される。
+pub fn hotkey(combo: []const u8) KeyboardError!void {
+    var modifiers = Modifiers{};
+    var key_name: ?[]const u8 = null;
+
+    var iter = TokenIterator{ .data = combo };
+    var last: ?[]const u8 = null;
+    while (iter.next()) |token| {
+        // 前回のトークンを修飾キーとして処理
+        if (last) |prev| {
+            if (!applyModifier(&modifiers, prev)) {
+                // 修飾キーでないトークンが途中にある → 不正
+                return error.UnknownKey;
+            }
+        }
+        last = token;
+    }
+    key_name = last;
+
+    const name = key_name orelse return error.UnknownKey;
+    try pressKey(name, modifiers);
+}
+
+/// "+" 区切りのトークンイテレータ。
+const TokenIterator = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *TokenIterator) ?[]const u8 {
+        if (self.pos >= self.data.len) return null;
+        const start = self.pos;
+        while (self.pos < self.data.len and self.data[self.pos] != '+') {
+            self.pos += 1;
+        }
+        const token = self.data[start..self.pos];
+        if (self.pos < self.data.len) self.pos += 1; // '+' をスキップ
+        if (token.len == 0) return self.next(); // 空トークンをスキップ
+        return token;
+    }
+};
+
+/// 修飾キー名を Modifiers に適用する。修飾キーでなければ false。
+fn applyModifier(modifiers: *Modifiers, name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(name, "Cmd") or std.ascii.eqlIgnoreCase(name, "Command")) {
+        modifiers.command = true;
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "Ctrl") or std.ascii.eqlIgnoreCase(name, "Control")) {
+        modifiers.control = true;
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "Alt") or std.ascii.eqlIgnoreCase(name, "Option")) {
+        modifiers.alt = true;
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(name, "Shift")) {
+        modifiers.shift = true;
+        return true;
+    }
+    return false;
 }
 
 /// 文字列を1文字ずつキーイベントとして送信する。
@@ -211,6 +279,59 @@ test "keyNameToCode: 不明キー" {
 test "charToKeyCode: 数字" {
     try std.testing.expectEqual(@as(?u16, 0x1D), charToKeyCode('0'));
     try std.testing.expectEqual(@as(?u16, 0x12), charToKeyCode('1'));
+}
+
+test "hotkey: パース — Cmd+Shift+a" {
+    // hotkey は CGEvent を使うので実際にはキーイベントが送信されるが、
+    // ここではパースロジックのみ検証 (TokenIterator + applyModifier)。
+    var modifiers = Modifiers{};
+    var iter = TokenIterator{ .data = "Cmd+Shift+a" };
+    var last: ?[]const u8 = null;
+    while (iter.next()) |token| {
+        if (last) |prev| {
+            try std.testing.expect(applyModifier(&modifiers, prev));
+        }
+        last = token;
+    }
+    try std.testing.expect(modifiers.command);
+    try std.testing.expect(modifiers.shift);
+    try std.testing.expect(!modifiers.control);
+    try std.testing.expect(!modifiers.alt);
+    try std.testing.expectEqualStrings("a", last.?);
+}
+
+test "hotkey: パース — Ctrl+Alt+Delete" {
+    var modifiers = Modifiers{};
+    var iter = TokenIterator{ .data = "Ctrl+Alt+Delete" };
+    var last: ?[]const u8 = null;
+    while (iter.next()) |token| {
+        if (last) |prev| {
+            try std.testing.expect(applyModifier(&modifiers, prev));
+        }
+        last = token;
+    }
+    try std.testing.expect(modifiers.control);
+    try std.testing.expect(modifiers.alt);
+    try std.testing.expect(!modifiers.command);
+    try std.testing.expect(!modifiers.shift);
+    try std.testing.expectEqualStrings("Delete", last.?);
+}
+
+test "hotkey: 修飾キーなし — 単独キー名" {
+    var modifiers = Modifiers{};
+    var iter = TokenIterator{ .data = "Return" };
+    var last: ?[]const u8 = null;
+    while (iter.next()) |token| {
+        if (last) |prev| {
+            try std.testing.expect(applyModifier(&modifiers, prev));
+        }
+        last = token;
+    }
+    try std.testing.expect(!modifiers.command);
+    try std.testing.expect(!modifiers.shift);
+    try std.testing.expect(!modifiers.control);
+    try std.testing.expect(!modifiers.alt);
+    try std.testing.expectEqualStrings("Return", last.?);
 }
 
 test "Modifiers: フラグ変換" {
