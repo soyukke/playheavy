@@ -4,103 +4,115 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクト概要
 
-playheavy は macOS Accessibility API を使い、任意の GUI アプリの UI 要素を探索・操作・検証する Zig ライブラリ兼 CLI ツール。Python バインディングと Inspector プロトコル (JSON-RPC 2.0 over TCP) による E2E テスト基盤を提供する。
+playheavy は macOS Accessibility API で GUI アプリの UI 要素を探索・操作・検証する Zig ライブラリ + CLI + Python バインディング。Inspector プロトコル (JSON-RPC 2.0 over TCP) により、AX 非対応のアプリも E2E テスト可能にする。
 
-## ビルド・テストコマンド
-
-justfile にまとめてある:
+## ビルド・テスト
 
 ```bash
 just build          # ライブラリ + CLI をビルド
 just test           # 全ユニットテスト実行
-just fmt            # zig fmt 実行
-just fmt-check      # フォーマットチェック
+just dylib          # Python バインディング用 .dylib ビルド
+just fmt            # zig fmt src/
 just clean          # キャッシュ・出力クリア
-
-# CLI
-just run <pid>      # テキストダンプ
-just codegen <pid>  # 操作記録 → Zig テストコード生成
-
-# Python バインディング
-just dylib          # .dylib ビルド
-just py-example     # Python example 実行
-
-# Inspector / E2E テスト
-just counter-app    # Counter App (Swift + Inspector) 起動
-just test-counter   # Counter App E2E テスト
-just showcase-app   # Showcase App 起動 (全機能テスト用)
-just test-showcase  # Showcase App E2E テスト + HTML レポート
-just jsonrpc-server # JSON-RPC 2.0 検証テストサーバー起動
-just test-jsonrpc   # JSON-RPC 2.0 検証テスト実行
 ```
 
-単一テスト実行: `pytest examples/test_counter.py --ph-port 9274`
+E2E テストは対象アプリを先に起動してから実行する:
+```bash
+just counter-app    # ターミナル1: Counter App 起動 (TCP 9274)
+just test-counter   # ターミナル2: Python E2E テスト
+just test-showcase  # Showcase App ビルド→起動→テスト→HTML レポート (一括)
+```
 
-Zig 0.15.2 を使用。Nix 環境では `nix develop` で Zig + ZLS が利用可能。
+単一テスト: `pytest examples/test_counter.py --ph-port 9274`
 
-## アーキテクチャ
+Zig 0.15.2。Nix 環境は `nix develop` で Zig + ZLS が入る。
 
-3つのビルドターゲット:
-- **ライブラリ** (`src/root.zig`) — パブリック API エントリポイント
-- **CLI** (`src/main.zig`) — PID を受け取り、テキストダンプまたは codegen を実行
-- **共有ライブラリ** (`src/capi.zig`) — C ABI エクスポート。Python バインディング (`python/playheavy/`) が ctypes FFI で呼び出す
+## アーキテクチャの層構造
 
-### モジュール構成
+```
+Python (ctypes FFI)  ←→  C ABI (capi.zig)  ←→  Zig ライブラリ (root.zig)
+     │                                              │
+pytest_plugin.py                               ax/ (低レベル AX API)
+trace.py (HTMLレポート)                        app.zig (高レベル API)
+                                               query.zig (E2E DSL)
+                                               protocol.zig + inspector.zig (JSON-RPC)
+```
 
-**Accessibility 層** (`src/ax/`):
-- `bindings.zig` — macOS フレームワークの手書き extern 宣言 (@cImport は使わない)
-- `element.zig` — `AXUIElementRef` のラッパー。属性取得・アクション実行・子要素列挙
-- `cf.zig` — CoreFoundation ユーティリティ (CFString ↔ Zig slice 変換、retain/release)
-- `errors.zig` — AXError (i32) → Zig error 変換
-- `objc.zig` — Objective-C runtime バインディング (Vision Framework 用 NSArray、msgSend、動的クラス生成)
+- **低レベル**: `ax/element.zig` は `AXUIElementRef` を直接操作。CF メモリ管理が必要
+- **高レベル**: `app.zig` は auto-wait + Selector パターンでメモリ管理を隠蔽
+- **C ABI**: `capi.zig` が Zig エラーを C エラーコードに変換し、Python から呼び出し可能にする
 
-**機能モジュール**:
-- `json.zig` — Element ツリーの JSON ストリーミング出力 (DOM 構築しない)
-- `screenshot.zig` — CGWindowListCreateImage でキャプチャ → ImageIO で PNG → Base64 ストリーミング出力
-- `ocr.zig` — Vision Framework テキスト認識 (VNRecognizeTextRequest、日本語+英語対応)
-- `mouse.zig` — 座標ベース CGEvent クリック (clickAt, doubleClickAt)
-- `keyboard.zig` — キーボードイベント送信 (press, hotkey, typeText)
-- `image_compare.zig` — ピクセルレベルスクリーンショット差分比較 + ヒートマップ生成
-- `wait.zig` — ポーリング戦略 (条件関数、テキスト/要素待機、安定領域検知)
-- `query.zig` — E2E テスト DSL (findElement, findAll, assert*, click, focus, raise, setValue)
-- `app.zig` — 高レベル App API (auto-wait、Selector ベース操作、40+ パブリックメソッド)
-- `codegen.zig` — Playwright スタイルのテスト記録 → Zig コード生成
-- `codegen_window.zig` — codegen 用ネイティブ UI ウィンドウ
+### 2つの動作モード
 
-**Inspector プロトコル**:
-- `protocol.zig` — JSON-RPC 2.0 プロトコル定義 (ロール、要素情報、エラーコード、メッセージパース)
-- `inspector.zig` — Inspector SDK サーバー (テスト対象アプリに組み込む)
-- `inspector_client.zig` — Inspector プロトコルクライアント (テスト側)
-- `docs/protocol.md` — プロトコル仕様書 (TCP 9274、12 メソッド、エラーコード、イベント通知)
+| モード | 接続方法 | 用途 |
+|--------|----------|------|
+| **AX モード** | `App(pid=...)` / `App.launch("名前")` | 任意の macOS アプリをそのままテスト |
+| **Inspector モード** | `App.connect(port=9274)` | アプリに Inspector SDK を組み込んでテスト (AX 非対応ゲーム等) |
 
-**Python バインディング** (`python/playheavy/`):
-- `__init__.py` — ctypes FFI ラッパー (`App`, `Locator` クラス、30+ C API 関数定義)。`PLAYHEAVY_LIB` 環境変数でライブラリパス指定可能
-- `pytest_plugin.py` — pytest プラグイン (--ph-trace, --ph-pid, --ph-app, --ph-port オプション、失敗時自動スクリーンショット)
-- `trace.py` — テストレポート HTML 生成 (ステップ追跡、Base64 インライン PNG)
+**混在不可**: AX モードと Inspector モードでは使えるメソッドが異なる。Inspector モードでは `waitForText()`, `assertScreenshot()` 等の AX 依存メソッドは動かない。
 
-### リンクするフレームワーク
+## 新しい API を Python に公開する手順
 
-ApplicationServices, CoreFoundation, ImageIO, Vision, AppKit の5つ + objc system library。`link_libc = true`。
+4ファイルを必ずセットで変更する:
 
-## E2E テストパターン
+1. **Zig 実装** (`src/app.zig` 等) — 機能を実装
+2. **C ABI** (`src/capi.zig`) — `export fn ph_*` で公開。引数は C 互換型のみ (`c_int`, `[*:0]const u8`, `*anyopaque`)。エラーは `errToCode()` で負の整数に変換して返す
+3. **Python ctypes** (`python/playheavy/__init__.py`) — `_lib.ph_*.restype` / `.argtypes` を定義
+4. **Python ラッパー** (同ファイル) — `App` or `Locator` クラスにメソッド追加
 
-E2E テストは Swift ターゲットアプリ + Inspector SDK + Python pytest の構成:
-1. Swift アプリ (`examples/*.swift`) に Inspector SDK を組み込み、TCP 9274 でサーバー起動
-2. Python テスト (`examples/test_*.py`) が Inspector プロトコル経由でアプリを操作・検証
-3. `--ph-trace=/tmp/trace.html` で HTML レポート出力、テスト失敗時は自動スクリーンショット
+**エラーコードの罠**: `errToCode()` にマッピングを追加し忘れると `-99` (汎用エラー) が返り、Python 側の例外型が間違う。`errToCode()` と `_ERROR_MAP` は必ず同時に更新する。
 
-## 重要な設計パターン
+## CF メモリ管理 — 間違えるとクラッシュする
 
-**CF メモリ管理**: CF/AX オブジェクトは CFRetain/CFRelease で参照カウント管理。`cf.release()`/`cf.retain()` ラッパーを使う。`CFArrayGetValueAtIndex` は非保持参照を返すため、保持する場合は CFRetain が必要。
+macOS CoreFoundation は参照カウント方式。`src/ax/cf.zig` の `retain()`/`release()` を使う。
 
-**Writer インターフェース**: `*std.Io.Writer` をポリモーフィックに使用。テストでは `std.Io.Writer.Allocating` でメモリ上の Writer を生成する。
+**ルール 1: "Copy" 関数の戻り値は必ず release**
+```zig
+const value = try element.copyAttributeValue("AXRole");
+defer cf.release(value);  // 忘れるとリーク
+```
 
-**extern 宣言方式**: @cImport ではなく `pub extern fn` で手書き宣言。新しい macOS API を追加する場合は `src/ax/bindings.zig` に追記する。ObjC runtime 呼び出しは `src/ax/objc.zig` 経由。
+**ルール 2: CFArray の要素は非保持参照 — 保持するなら retain が必要**
+```zig
+const child_ref = c.CFArrayGetValueAtIndex(array, i);
+cf.retain(child_ref);  // 忘れると array 解放後にクラッシュ
+```
+
+**ルール 3: getChildren() は二段階解放**
+```zig
+const children = try element.getChildren(allocator);
+defer {
+    for (children) |child| child.deinit();  // 各要素の CFRelease
+    allocator.free(children);                // Zig 配列の解放
+}
+```
+
+**高レベル API (`app.zig`) を使えば自動管理される**。`query.zig` を直接使う場合のみ手動管理が必要。
+
+## Inspector プロトコル
+
+仕様は `docs/protocol.md`。Swift アプリ側の組み込み手順:
+1. `InspectorServer` を生成
+2. `server.register()` で UI 要素を登録 (eid が返る)
+3. `server.start()` で TCP 9274 リスン開始
+4. ゲームループ等で `server.updateText(eid, newText)` を呼び状態同期
+
+テスト側は `health` メソッドで `ready=true` を待ってから操作する。待たないと初期化レースが起きる。
+
+## macOS 外部宣言の追加方法
+
+`@cImport` は使わない。新しい macOS API が必要な場合:
+- `src/ax/bindings.zig` に `pub extern fn` で宣言を追記
+- ObjC runtime 呼び出しは `src/ax/objc.zig` の `objc_msgSend` 経由
+
+## build.zig の注意
+
+新しいビルドターゲットを追加する場合、**フレームワークリンクはモジュール単位で必要**。`lib_mod` にリンクしても他モジュールには伝播しない。5 フレームワーク + objc を全モジュールに設定する。
 
 ## macOS 権限
 
-- **Accessibility**: `AXIsProcessTrusted()` — System Settings > Privacy & Security > Accessibility
-- **Screen Recording**: `CGPreflightScreenCaptureAccess()` — System Settings > Privacy & Security > Screen Recording
+- **Accessibility**: System Settings > Privacy & Security > Accessibility
+- **Screen Recording**: System Settings > Privacy & Security > Screen Recording
 
 ## 言語
 
