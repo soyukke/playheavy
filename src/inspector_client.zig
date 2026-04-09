@@ -112,7 +112,7 @@ pub const InspectorClient = struct {
                 buf[offset] = ',';
                 offset += 1;
             }
-            offset += (try std.fmt.bufPrint(buf[offset..], "\"name\":\"{s}\"", .{n})).len;
+            offset += try fmtEscaped(&buf, offset, "name", n);
         }
         offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
 
@@ -208,7 +208,7 @@ pub const InspectorClient = struct {
                 buf[offset] = ',';
                 offset += 1;
             }
-            offset += (try std.fmt.bufPrint(buf[offset..], "\"name\":\"{s}\"", .{n})).len;
+            offset += try fmtEscaped(&buf, offset, "name", n);
         }
         offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
 
@@ -222,11 +222,14 @@ pub const InspectorClient = struct {
     /// 要素にテキストを設定する。
     pub fn fill(self: *InspectorClient, eid: usize, value: []const u8) !void {
         var buf: [4096]u8 = undefined;
+        var offset: usize = 0;
         const id = self.nextId();
-        const req = try std.fmt.bufPrint(&buf,
-            \\{{"jsonrpc":"2.0","method":"fill","params":{{"eid":{d},"value":"{s}"}},"id":{d}}}
-        , .{ eid, value, id });
-        try protocol.writeLine(self.fd, req);
+        offset += (try std.fmt.bufPrint(buf[offset..],
+            \\{{"jsonrpc":"2.0","method":"fill","params":{{"eid":{d},
+        , .{eid})).len;
+        offset += try fmtEscaped(&buf, offset, "value", value);
+        offset += (try std.fmt.bufPrint(buf[offset..], "}},\"id\":{d}}}", .{id})).len;
+        try protocol.writeLine(self.fd, buf[0..offset]);
 
         var resp_buf: [4096]u8 = undefined;
         const line = try self.readResponseLine(&resp_buf, id);
@@ -243,8 +246,9 @@ pub const InspectorClient = struct {
         var offset: usize = 0;
         const id = self.nextId();
         offset += (try std.fmt.bufPrint(buf[offset..],
-            \\{{"jsonrpc":"2.0","method":"type_text","params":{{"text":"{s}"
-        , .{text})).len;
+            \\{{"jsonrpc":"2.0","method":"type_text","params":{{
+        , .{})).len;
+        offset += try fmtEscaped(&buf, offset, "text", text);
         if (eid) |e| {
             offset += (try std.fmt.bufPrint(buf[offset..], ",\"eid\":{d}", .{e})).len;
         }
@@ -386,3 +390,50 @@ pub const HealthResult = struct {
     element_count: usize,
     pid: ?i32,
 };
+
+/// リクエスト JSON にユーザー文字列を安全に埋め込むヘルパー。
+/// buf[offset..] に直接 `"key":"escaped_value"` を書き込む。
+/// 中間バッファを使わないため、サイズ上限は呼び出し元のバッファ残量のみ。
+fn fmtEscaped(buf: []u8, offset: usize, key: []const u8, value: []const u8) !usize {
+    const rest = buf[offset..];
+    // `"key":"` を書き込む
+    const prefix_len = (try std.fmt.bufPrint(rest, "\"{s}\":\"", .{key})).len;
+    // value をエスケープして直接書き込む
+    const escaped = try protocol.jsonEscapeString(rest[prefix_len..], value);
+    // 閉じ `"` を書き込む
+    const total = prefix_len + escaped.len;
+    if (total >= rest.len) return error.NoSpaceLeft;
+    rest[total] = '"';
+    return total + 1;
+}
+
+// ================================================================
+// テスト
+// ================================================================
+
+test "fmtEscaped: 特殊文字を含む値が有効な JSON になる" {
+    var buf: [512]u8 = undefined;
+    // ダブルクォートとバックスラッシュを含む値
+    const len = try fmtEscaped(&buf, 0, "value", "say \"hello\" \\ world\nnewline");
+
+    // 結果を JSON オブジェクトとしてパースできることを検証
+    var json_buf: [1024]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf, "{{{s}}}", .{buf[0..len]});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    const obj = parsed.object;
+    try std.testing.expectEqualStrings("say \"hello\" \\ world\nnewline", obj.get("value").?.string);
+}
+
+test "fmtEscaped: 空文字列" {
+    var buf: [512]u8 = undefined;
+    const len = try fmtEscaped(&buf, 0, "text", "");
+
+    var json_buf: [1024]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf, "{{{s}}}", .{buf[0..len]});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    try std.testing.expectEqualStrings("", parsed.object.get("text").?.string);
+}

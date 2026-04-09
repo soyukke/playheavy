@@ -387,6 +387,12 @@ pub const Inspector = struct {
         return response;
     }
 
+    /// i64 の eid 値を安全に usize に変換する。範囲外の場合は null。
+    fn parseEid(val: i64) ?usize {
+        if (val < 0 or val > std.math.maxInt(usize)) return null;
+        return @intCast(val);
+    }
+
     /// メソッドディスパッチ。対応するハンドラを呼び出してレスポンスを返す。
     fn dispatchMethod(self: *Inspector, conn_fd: std.posix.socket_t, id: ?i64, method: []const u8, params: ?std.json.ObjectMap, line: []const u8, resp_buf: []u8) ![]const u8 {
         if (std.mem.eql(u8, method, "ping")) {
@@ -403,30 +409,30 @@ pub const Inspector = struct {
             return self.handleFindAll(resp_buf, id, protocol.getStr(params, "role"), protocol.getStr(params, "name"));
         } else if (std.mem.eql(u8, method, "click")) {
             const eid_val = protocol.getInt(params, "eid") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing eid");
-            if (eid_val < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
-            return self.handleClick(resp_buf, id, @intCast(eid_val));
+            const eid = parseEid(eid_val) orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+            return self.handleClick(resp_buf, id, eid);
         } else if (std.mem.eql(u8, method, "get_text")) {
             const eid_val = protocol.getInt(params, "eid") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing eid");
-            if (eid_val < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
-            return self.handleGetText(resp_buf, id, @intCast(eid_val));
+            const eid = parseEid(eid_val) orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+            return self.handleGetText(resp_buf, id, eid);
         } else if (std.mem.eql(u8, method, "fill")) {
             const eid_val = protocol.getInt(params, "eid") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing eid");
-            if (eid_val < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
+            const eid = parseEid(eid_val) orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
             const value = protocol.getStr(params, "value") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing value");
-            return self.handleFill(resp_buf, id, @intCast(eid_val), value);
+            return self.handleFill(resp_buf, id, eid, value);
         } else if (std.mem.eql(u8, method, "type_text")) {
             const text = protocol.getStr(params, "text") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing text");
-            const eid_opt: ?usize = if (protocol.getInt(params, "eid")) |e| blk: {
-                if (e < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
-                break :blk @intCast(e);
-            } else null;
+            const eid_opt: ?usize = if (protocol.getInt(params, "eid")) |e|
+                parseEid(e) orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid")
+            else
+                null;
             return self.handleTypeText(resp_buf, id, text, eid_opt);
         } else if (std.mem.eql(u8, method, "subscribe")) {
             const event_str = protocol.getStr(params, "event") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing event");
-            const eid_filter: ?usize = if (protocol.getInt(params, "eid")) |e| blk: {
-                if (e < 0) return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid");
-                break :blk @intCast(e);
-            } else null;
+            const eid_filter: ?usize = if (protocol.getInt(params, "eid")) |e|
+                parseEid(e) orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "invalid eid")
+            else
+                null;
             return self.handleSubscribe(resp_buf, id, conn_fd, event_str, eid_filter);
         } else if (std.mem.eql(u8, method, "unsubscribe")) {
             const event_str = protocol.getStr(params, "event") orelse return protocol.fmtError(resp_buf, id, protocol.ErrorCode.INVALID_PARAMS, "missing event");
@@ -477,6 +483,7 @@ pub const Inspector = struct {
             , .{ key_esc, val_esc }) catch return error.MessageTooLong).len;
         }
 
+        if (offset >= buf.len) return error.MessageTooLong;
         buf[offset] = '}';
         offset += 1;
         return offset;
@@ -509,6 +516,7 @@ pub const Inspector = struct {
         for (self.elements.items, 0..) |elem, eid| {
             if (!elem.active) continue;
             if (!first) {
+                if (offset >= buf.len) return error.MessageTooLong;
                 buf[offset] = ',';
                 offset += 1;
             }
@@ -576,6 +584,7 @@ pub const Inspector = struct {
                 if (!std.mem.eql(u8, elem.name, n)) continue;
             }
             if (!first) {
+                if (offset >= buf.len) return error.MessageTooLong;
                 buf[offset] = ',';
                 offset += 1;
             }
@@ -823,61 +832,53 @@ pub const Inspector = struct {
     /// イベントを通知する (内部用)。mutex は呼び出し側で保持済みの前提。
     /// メッセージと宛先 fd をコピーし、mutex 外で送信する。
     fn notifyEvent(self: *Inspector, event: EventKind, eid: usize) void {
+        var evt_buf: [8192]u8 = undefined;
+        const msg = self.fmtEventJson(&evt_buf, event, eid, null, null) orelse {
+            std.log.warn("playheavy: event notification dropped (buffer overflow): event={s} eid={d}", .{ event.toString(), eid });
+            return;
+        };
+        self.broadcastToSubscribers(event, eid, msg);
+    }
+
+    /// property_changed イベントを通知する。変更されたキーと値を含む。
+    fn notifyPropertyChanged(self: *Inspector, eid: usize, key: []const u8, value: []const u8) void {
+        var evt_buf: [8192]u8 = undefined;
+        const msg = self.fmtEventJson(&evt_buf, .property_changed, eid, key, value) orelse {
+            std.log.warn("playheavy: property_changed notification dropped (buffer overflow): eid={d} key={s}", .{ eid, key });
+            return;
+        };
+        self.broadcastToSubscribers(.property_changed, eid, msg);
+    }
+
+    /// サブスクライバにメッセージを送信する共通ヘルパー。
+    /// mutex は呼び出し側で保持済みの前提。送信中は一時的に解放する。
+    fn broadcastToSubscribers(self: *Inspector, event: EventKind, eid: usize, msg: []const u8) void {
         if (!self.hasSubscriber(event, eid)) return;
 
-        var evt_buf: [4096]u8 = undefined;
-        const msg = self.fmtEventJson(&evt_buf, event, eid, null, null) orelse return;
+        // 宛先 fd をスタックバッファにコピー (64件超はヒープフォールバック)
+        var stack_fds: [64]std.posix.socket_t = undefined;
+        const need_heap = self.subscriptions.items.len > stack_fds.len;
+        const fds = if (need_heap)
+            self.allocator.alloc(std.posix.socket_t, self.subscriptions.items.len) catch return
+        else
+            stack_fds[0..self.subscriptions.items.len];
+        defer if (need_heap) self.allocator.free(fds);
 
-        // 宛先 fd とメッセージを mutex 内でコピー
-        var fds: [32]std.posix.socket_t = undefined;
         var fd_count: usize = 0;
         for (self.subscriptions.items) |sub| {
             if (sub.event != event) continue;
             if (sub.eid_filter) |filter_eid| {
                 if (filter_eid != eid) continue;
             }
-            if (fd_count < fds.len) {
-                fds[fd_count] = sub.fd;
-                fd_count += 1;
-            }
+            fds[fd_count] = sub.fd;
+            fd_count += 1;
         }
-        var msg_copy: [4096]u8 = undefined;
-        const msg_len = msg.len;
-        @memcpy(msg_copy[0..msg_len], msg);
 
-        // mutex を解放してから送信
-        self.mutex.unlock();
-        defer self.mutex.lock();
-        for (fds[0..fd_count]) |fd| {
-            self.safeWriteLine(fd, msg_copy[0..msg_len]) catch {};
-        }
-    }
+        // メッセージをコピーして mutex 外で送信
+        var msg_copy: [8192]u8 = undefined;
+        const msg_len = @min(msg.len, msg_copy.len);
+        @memcpy(msg_copy[0..msg_len], msg[0..msg_len]);
 
-    /// property_changed イベントを通知する。変更されたキーと値を含む。
-    fn notifyPropertyChanged(self: *Inspector, eid: usize, key: []const u8, value: []const u8) void {
-        if (!self.hasSubscriber(.property_changed, eid)) return;
-
-        var evt_buf: [4096]u8 = undefined;
-        const msg = self.fmtEventJson(&evt_buf, .property_changed, eid, key, value) orelse return;
-
-        // 宛先 fd とメッセージを mutex 内でコピー
-        var fds: [32]std.posix.socket_t = undefined;
-        var fd_count: usize = 0;
-        for (self.subscriptions.items) |sub| {
-            if (sub.event != .property_changed) continue;
-            if (sub.eid_filter) |filter_eid| {
-                if (filter_eid != eid) continue;
-            }
-            if (fd_count < fds.len) {
-                fds[fd_count] = sub.fd;
-                fd_count += 1;
-            }
-        }
-        var msg_copy: [4096]u8 = undefined;
-        const msg_len = msg.len;
-        @memcpy(msg_copy[0..msg_len], msg);
-
-        // mutex を解放してから送信
         self.mutex.unlock();
         defer self.mutex.lock();
         for (fds[0..fd_count]) |fd| {
@@ -938,22 +939,12 @@ pub const Inspector = struct {
         }
 
         // params オブジェクトとトップレベルオブジェクトを閉じる
+        if (offset + 2 > evt_buf.len) return null;
         evt_buf[offset] = '}';
         offset += 1;
         evt_buf[offset] = '}';
         offset += 1;
         return evt_buf[0..offset];
-    }
-
-    /// サブスクライバにイベントメッセージを送信する。
-    fn broadcastEvent(self: *Inspector, event: EventKind, eid: usize, msg: []const u8) void {
-        for (self.subscriptions.items) |sub| {
-            if (sub.event != event) continue;
-            if (sub.eid_filter) |filter_eid| {
-                if (filter_eid != eid) continue;
-            }
-            self.safeWriteLine(sub.fd, msg) catch {};
-        }
     }
 
     /// イベント通知付き要素登録。register() の結果に対して element_added を発火。
@@ -1118,4 +1109,38 @@ test "updateProperty: 非空文字列から空文字列への更新" {
         }
     }
     return error.TestUnexpectedResult;
+}
+
+test "fmtElementJson: バッファ末端で閉じ括弧がオーバーフローしない" {
+    const elem = RegisteredElement{
+        .role = .button,
+        .name = "a",
+        .bounds = .{},
+        .text = "",
+        .active = true,
+        .properties = &.{},
+    };
+
+    // 十分なバッファで正常な出力サイズを測定
+    var large_buf: [4096]u8 = undefined;
+    const full_len = try Inspector.fmtElementJson(&large_buf, 0, elem);
+
+    // 閉じ括弧の1バイト分足りないバッファ → MessageTooLong を返すべき (パニックではなく)
+    const result = Inspector.fmtElementJson(large_buf[0 .. full_len - 1], 0, elem);
+    try std.testing.expectError(error.MessageTooLong, result);
+}
+
+test "fmtElementJson: バッファがゼロの場合にパニックしない" {
+    const elem = RegisteredElement{
+        .role = .button,
+        .name = "test",
+        .bounds = .{},
+        .text = "",
+        .active = true,
+        .properties = &.{},
+    };
+
+    var empty_buf: [0]u8 = undefined;
+    const result = Inspector.fmtElementJson(&empty_buf, 0, elem);
+    try std.testing.expectError(error.MessageTooLong, result);
 }

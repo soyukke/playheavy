@@ -183,6 +183,13 @@ pub fn parseRequest(arena: std.mem.Allocator, line: []const u8) !ParsedRequest {
     if (parsed != .object) return error.ParseError;
     const obj = parsed.object;
 
+    // JSON-RPC 2.0 仕様: "jsonrpc" フィールドは "2.0" でなければならない
+    const jsonrpc = if (obj.get("jsonrpc")) |v| switch (v) {
+        .string => |s| s,
+        else => return error.InvalidMessage,
+    } else return error.InvalidMessage;
+    if (!std.mem.eql(u8, jsonrpc, "2.0")) return error.InvalidMessage;
+
     const method = if (obj.get("method")) |v| switch (v) {
         .string => |s| s,
         else => return error.InvalidMessage,
@@ -548,6 +555,32 @@ test "parseRequest: 不正な JSON" {
     try std.testing.expectError(error.ParseError, parseRequest(arena.allocator(), "not json"));
 }
 
+test "parseRequest: jsonrpc フィールドが欠落している場合はエラー" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // jsonrpc フィールドなし
+    try std.testing.expectError(error.InvalidMessage, parseRequest(arena.allocator(),
+        \\{"method":"ping","id":1}
+    ));
+}
+
+test "parseRequest: jsonrpc が 2.0 以外の場合はエラー" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // jsonrpc が "1.0"
+    try std.testing.expectError(error.InvalidMessage, parseRequest(arena.allocator(),
+        \\{"jsonrpc":"1.0","method":"ping","id":1}
+    ));
+}
+
+test "parseRequest: jsonrpc が文字列以外の場合はエラー" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidMessage, parseRequest(arena.allocator(),
+        \\{"jsonrpc":2,"method":"ping","id":1}
+    ));
+}
+
 test "parseResponse: 成功レスポンス" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -634,6 +667,62 @@ test "getStr / getInt / getFloat / getBool: 型安全な抽出" {
     try std.testing.expect(getInt(obj, "name") == null);
     // 存在しないキー
     try std.testing.expect(getStr(obj, "missing") == null);
+}
+
+test "writeLine: データ+改行が正しく書き込まれる" {
+    // socketpair で writeLine→readLine のラウンドトリップを検証
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return;
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+
+    try writeLine(fds[0], "hello world");
+
+    var reader = LineReader.init(fds[1]);
+    var read_buf: [256]u8 = undefined;
+    const line = try reader.readLine(&read_buf);
+    try std.testing.expectEqualStrings("hello world", line);
+}
+
+test "writeLine: 空データでも改行が送信される" {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return;
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+
+    try writeLine(fds[0], "");
+
+    var reader = LineReader.init(fds[1]);
+    var read_buf: [256]u8 = undefined;
+    const line = try reader.readLine(&read_buf);
+    try std.testing.expectEqualStrings("", line);
+}
+
+test "readLine: バッファを正確に満たすメッセージを正しく読み取る" {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return;
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+
+    // 5バイトのバッファに "hello\n" を送信 → ちょうど収まる
+    try writeLine(fds[0], "hello");
+    var reader = LineReader.init(fds[1]);
+    var buf: [5]u8 = undefined;
+    const line = try reader.readLine(&buf);
+    try std.testing.expectEqualStrings("hello", line);
+}
+
+test "readLine: バッファを超えるメッセージで MessageTooLong" {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return;
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+
+    // 3バイトのバッファに "hello\n" → 超過
+    try writeLine(fds[0], "hello");
+    var reader = LineReader.init(fds[1]);
+    var buf: [3]u8 = undefined;
+    try std.testing.expectError(error.MessageTooLong, reader.readLine(&buf));
 }
 
 test "getFloat: 整数値も浮動小数点として取得できる" {
