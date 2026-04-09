@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# pre-commit hook: gitleaks でシークレット・個人情報をスキャン
+set -e
+
+if ! command -v gitleaks &> /dev/null; then
+    echo "⚠ gitleaks が見つかりません。nix develop で開発環境に入ってください。"
+    exit 1
+fi
+
+# ステージされた変更のみスキャン
+gitleaks protect --staged --config .gitleaks.toml --verbose
+
+echo "✓ gitleaks: シークレット検出なし"

@@ -83,6 +83,12 @@ jsonrpc-server:
 test-jsonrpc:
     PYTHONPATH=python python examples/test_jsonrpc.py
 
+# 開発環境セットアップ (clone 後に1回実行)
+setup:
+    cp scripts/hooks/pre-commit .git/hooks/pre-commit
+    chmod +x .git/hooks/pre-commit
+    @echo "✓ git hooks をインストールしました"
+
 # キャッシュ・出力クリア
 clean:
     rm -rf .zig-cache zig-out
