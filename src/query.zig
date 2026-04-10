@@ -106,34 +106,6 @@ fn matchesQuery(allocator: std.mem.Allocator, element: Element, query: Query) !b
     return true;
 }
 
-// --- アサーション ---
-
-/// 要素が存在することを確認し、見つかった要素を返す。
-pub fn assertExists(allocator: std.mem.Allocator, root: Element, query: Query) !Element {
-    return findElement(allocator, root, query);
-}
-
-/// 要素のロールが期待値と一致することを確認する。
-pub fn assertRole(allocator: std.mem.Allocator, element: Element, expected: []const u8) !void {
-    const role = try element.getRole(allocator);
-    defer allocator.free(role);
-    if (!std.mem.eql(u8, role, expected)) return error.AssertionFailed;
-}
-
-/// 要素のタイトルが期待値と一致することを確認する。
-pub fn assertTitle(allocator: std.mem.Allocator, element: Element, expected: []const u8) !void {
-    const title = try element.getTitle(allocator);
-    defer allocator.free(title);
-    if (!std.mem.eql(u8, title, expected)) return error.AssertionFailed;
-}
-
-/// 要素の値が期待値と一致することを確認する。
-pub fn assertValue(allocator: std.mem.Allocator, element: Element, expected: []const u8) !void {
-    const value = try element.getValue(allocator);
-    defer allocator.free(value);
-    if (!std.mem.eql(u8, value, expected)) return error.AssertionFailed;
-}
-
 // --- アクション (便利ラッパー) ---
 
 /// AXPress アクションを実行する (ボタンクリック等)。

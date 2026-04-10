@@ -219,15 +219,6 @@ pub const App = struct {
         try mouse.scroll(deltaX, deltaY);
     }
 
-    /// 要素の中心にカーソルを移動してからスクロールする。
-    pub fn scrollAt(self: *App, selector: Selector, deltaX: i32, deltaY: i32) !void {
-        const elem = try self.waitAndFind(selector.toQuery());
-        defer elem.deinit();
-        const pos = try elem.getPosition();
-        const size = try elem.getSize();
-        try mouse.scrollAt(pos.x + size.width / 2.0, pos.y + size.height / 2.0, deltaX, deltaY);
-    }
-
     /// 要素にフォーカスを設定する (AXFocused = true)。
     pub fn focusElement(self: *App, selector: Selector) !void {
         const elem = try self.waitAndFind(selector.toQuery());

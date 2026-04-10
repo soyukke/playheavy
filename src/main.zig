@@ -4,7 +4,6 @@ const Element = @import("ax/element.zig").Element;
 const screenshot = @import("screenshot.zig");
 const ocr = @import("ocr.zig");
 const mouse = @import("mouse.zig");
-const query = @import("query.zig");
 const codegen_mod = @import("codegen.zig");
 const codegen_window = @import("codegen_window.zig");
 

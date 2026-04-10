@@ -855,14 +855,6 @@ class App:
         resp = self._send("find_all", **params)
         return resp.get("elements", [])
 
-    def fill_element(self, eid: int, value: str):
-        """Inspector で要素にテキストを設定する。fill(value, eid=eid) を推奨。"""
-        self.fill(value, eid=eid)
-
-    def type_text_inspector(self, text: str, *, eid: int | None = None):
-        """Inspector でテキストを入力する。type_text(text, eid=eid) を推奨。"""
-        self.type_text(text, eid=eid)
-
     def subscribe(self, event: str, eid: int | None = None):
         """イベントを購読する。"""
         params: dict = {"event": event}
